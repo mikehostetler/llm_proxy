@@ -6,6 +6,7 @@ defmodule LLMProxy.Schemas.UsageLog do
   import Ecto.Changeset
 
   schema "usage_log" do
+    field(:charge_key, :boolean, load_in_query: false)
     field(:key_id, :string)
     field(:model, :string)
     field(:input_tokens, :integer)

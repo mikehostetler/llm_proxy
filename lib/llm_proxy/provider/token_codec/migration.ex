@@ -11,6 +11,7 @@ defmodule LLMProxy.Provider.TokenCodec.Migration do
   alias LLMProxy.Provider.TokenCodec
   alias LLMProxy.Schemas.ProviderToken
   alias LLMProxy.Storage.Repo
+  alias LLMProxy.TokenPool.Cache
 
   @fields [:token, :refresh_token]
 
@@ -47,14 +48,16 @@ defmodule LLMProxy.Provider.TokenCodec.Migration do
   def rotate_all, do: migrate(:rotate)
 
   defp migrate(direction) do
-    Repo.transaction(fn ->
-      ProviderToken
-      |> order_by([t], asc: t.id)
-      |> Repo.all()
-      |> Enum.reduce(
-        %{rows: 0, changed_rows: 0, changed_fields: 0},
-        &migrate_and_count(&1, &2, direction)
-      )
+    Cache.write(fn ->
+      Repo.transaction(fn ->
+        ProviderToken
+        |> order_by([t], asc: t.id)
+        |> Repo.all()
+        |> Enum.reduce(
+          %{rows: 0, changed_rows: 0, changed_fields: 0},
+          &migrate_and_count(&1, &2, direction)
+        )
+      end)
     end)
   end
 

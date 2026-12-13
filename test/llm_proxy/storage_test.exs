@@ -11,6 +11,11 @@ defmodule LLMProxy.StorageTest do
 
   setup do
     :ok = Sandbox.checkout(SQLite)
+    :ok = LLMProxy.TestSupport.allow_token_pool()
+  end
+
+  def count_query(_, _, _, {pid, ref}) do
+    if pid == self(), do: send(pid, ref)
   end
 
   describe "API keys" do
@@ -159,6 +164,76 @@ defmodule LLMProxy.StorageTest do
       assert :ok == Storage.check_quota(key)
     end
 
+    test "rolling quotas read each active window once and see new usage on the next check" do
+      {:ok, key, _} =
+        Storage.create_key("windowed", %{
+          quota_4h_input: 50_001,
+          quota_4h_output: 2,
+          quota_4h_messages: 2,
+          quota_week_input: 50_002,
+          quota_week_output: 3,
+          quota_week_messages: 3,
+          min_cache_ratio: 0.5,
+          budget_period: "4h",
+          max_budget_usd: 0.5
+        })
+
+      {:ok, other, _} = Storage.create_key("separate")
+
+      now = DateTime.utc_now()
+
+      attrs = %{
+        key_id: key.id,
+        model: "test",
+        input_tokens: 50_000,
+        output_tokens: 1,
+        cache_read_tokens: 0,
+        cost_usd: 0.25,
+        timestamp: now
+      }
+
+      assert {:ok, _} = Storage.record_usage(%{attrs | key_id: other.id})
+      assert {:ok, _} = Storage.record_usage(%{attrs | timestamp: DateTime.add(now, -8, :day)})
+
+      assert {:ok, _} =
+               Storage.record_usage(%{
+                 attrs
+                 | timestamp: DateTime.add(now, -1, :day),
+                   input_tokens: 1
+               })
+
+      assert :ok = Storage.check_quota(key)
+
+      assert {:ok, _} = Storage.record_usage(attrs)
+      ref = make_ref()
+      event = SQLite.config()[:telemetry_prefix] ++ [:query]
+      :ok = :telemetry.attach(ref, event, &__MODULE__.count_query/4, {self(), ref})
+      on_exit(fn -> :telemetry.detach(ref) end)
+
+      assert {:error, "Cache hit ratio too low" <> _} = Storage.check_quota(key)
+      assert_received ^ref
+      assert_received ^ref
+      refute_received ^ref
+
+      lifetime = %{key | budget_period: nil, total_spend_usd: 0.5}
+      assert {:error, "Budget exceeded" <> _} = Storage.check_quota(lifetime)
+      refute_received ^ref
+
+      assert :ok = Storage.check_quota(%{key | min_cache_ratio: 0.0})
+
+      assert {:error, "Budget exceeded" <> _} =
+               Storage.check_quota(%{key | budget_period: "week"})
+
+      assert {:error, "Weekly message quota exceeded (2/2)"} =
+               Storage.check_quota(%{key | quota_week_messages: 2})
+
+      assert {:error, "4h input quota exceeded (50000/50000)"} =
+               Storage.check_quota(%{key | quota_4h_input: 50_000, quota_week_messages: 2})
+
+      assert {:ok, _} = Storage.record_usage(attrs)
+      assert {:error, "Budget exceeded" <> _} = Storage.check_quota(key)
+    end
+
     test "4h input quota exceeded" do
       {:ok, key, _} = Storage.create_key("limited", %{quota_4h_input: 1000})
 
@@ -208,6 +283,51 @@ defmodule LLMProxy.StorageTest do
   end
 
   describe "budget and cache ratio" do
+    test "shared windows preserve limit order, repeated metrics and per-key isolation" do
+      alias LLMProxy.Limit
+
+      limits = [
+        Limit.requests(:hour, 2),
+        Limit.concurrent_requests(1),
+        Limit.input_tokens(:day, 9),
+        Limit.output_tokens(:hour, 5),
+        Limit.requests(:hour, 1),
+        Limit.cost(:hour, 0.5)
+      ]
+
+      {:ok, key, _} = Storage.create_key("shared", %{budget_limits: limits})
+      {:ok, other, _} = Storage.create_key("other")
+      assert :ok = Storage.check_quota(key)
+
+      for id <- [key.id, other.id] do
+        {:ok, _} =
+          Storage.record_usage(%{
+            key_id: id,
+            model: "test",
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 2,
+            cache_write_tokens: 3,
+            cost_usd: 0.5,
+            timestamp: DateTime.utc_now()
+          })
+      end
+
+      assert {:error, "input_tokens limit exceeded for day" <> _} = Storage.check_quota(key)
+
+      for {metric, max} <- [
+            output_tokens: 5,
+            requests: 1,
+            cost_usd: 0.5,
+            cache_read_tokens: 2,
+            cache_write_tokens: 3
+          ] do
+        check = %{key | budget_limits: [Limit.requests(:hour, 2), Limit.new(metric, :hour, max)]}
+        assert {:error, reason} = Storage.check_quota(check)
+        assert String.starts_with?(reason, "#{metric} limit exceeded for hour")
+      end
+    end
+
     test "composable budget limits are enforced" do
       {:ok, key, _} =
         Storage.create_key("budget-limits", %{
@@ -354,7 +474,7 @@ defmodule LLMProxy.StorageTest do
       {:ok, _token} = Storage.add_token("openai", "api-key", "existing")
 
       Storage.seed_tokens_from_env([
-        %{provider: "openai", kind: "api-key", tokens: ["existing", "new-token"]}
+        %{provider: "openai", kind: "api-key", tokens: ["existing", "new-token", "new-token"]}
       ])
 
       tokens = Storage.list_tokens(%{provider: "openai"})

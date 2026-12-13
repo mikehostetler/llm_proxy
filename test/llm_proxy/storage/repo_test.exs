@@ -2,6 +2,7 @@ defmodule LLMProxy.Storage.RepoTest do
   use ExUnit.Case, async: false
 
   alias LLMProxy.Storage.Repo
+  alias LLMProxy.TokenPool.Cache
 
   defmodule HostRepo do
     def __adapter__, do: Ecto.Adapters.SQLite3
@@ -25,6 +26,7 @@ defmodule LLMProxy.Storage.RepoTest do
 
     assert Repo.configured() == LLMProxy.Storage.Repo.SQLite
     assert Repo.bundled?()
+    assert Cache.local_storage?()
   end
 
   test "delegates metadata to configured host repo" do
@@ -32,6 +34,7 @@ defmodule LLMProxy.Storage.RepoTest do
 
     assert Repo.configured() == HostRepo
     refute Repo.bundled?()
+    refute Cache.local_storage?()
     assert Repo.adapter() == Ecto.Adapters.SQLite3
     assert Repo.config() == [database: "host.db"]
   end

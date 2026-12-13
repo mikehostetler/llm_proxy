@@ -11,6 +11,8 @@ defmodule LLMProxy.Providers.OpenAICodex.OAuth do
   alias LLMProxy.Provider.Credential
   alias LLMProxy.Provider.TokenCodec
   alias LLMProxy.Schemas.ProviderToken
+  alias LLMProxy.Storage.Repo
+  import Ecto.Query, only: [from: 2]
 
   @token_url "https://auth.openai.com/oauth/token"
 
@@ -61,7 +63,7 @@ defmodule LLMProxy.Providers.OpenAICodex.OAuth do
   def refresh_if_needed(%Credential{} = token, refresh_fun)
       when is_function(refresh_fun, 2) do
     if refreshable_expired?(token) do
-      refresh(token, refresh_fun)
+      coordinated_refresh(token, refresh_fun)
     else
       {:ok, token}
     end
@@ -87,6 +89,35 @@ defmodule LLMProxy.Providers.OpenAICodex.OAuth do
   end
 
   defp refreshable_expired?(_token), do: false
+
+  defp coordinated_refresh(token, refresh_fun) do
+    if Repo.shared_postgres?() do
+      Repo.configured().transact(fn -> refresh_locked(token, refresh_fun) end)
+    else
+      refresh(token, refresh_fun)
+    end
+  end
+
+  # A waiter sees the committed rotation before using a single-use refresh token.
+  defp refresh_locked(token, refresh_fun) do
+    stored =
+      Repo.one(
+        from(t in ProviderToken,
+          where:
+            t.id == ^token.id and t.provider == ^token.provider and t.kind == ^token.kind and
+              t.enabled,
+          lock: "FOR UPDATE"
+        )
+      )
+
+    with %ProviderToken{} <- stored,
+         {:ok, current} <- TokenCodec.credential(stored) do
+      if refreshable_expired?(current), do: refresh(current, refresh_fun), else: {:ok, current}
+    else
+      nil -> {:error, :not_found}
+      error -> error
+    end
+  end
 
   defp refresh(%Credential{} = token, refresh_fun) do
     with {:ok, refreshed} <- refresh_fun.(refresh_request(token), refresh_options()),

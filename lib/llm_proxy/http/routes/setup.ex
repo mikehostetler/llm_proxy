@@ -100,7 +100,7 @@ defmodule LLMProxy.HTTP.Routes.Setup do
 
     with {:ok, %Auth{} = auth} <-
            parse_auth(conn.query_params, get_req_header(conn, "authorization")),
-         api_key when not is_nil(api_key) <- Storage.find_key(auth.api_key) do
+         api_key when not is_nil(api_key) <- Storage.authenticate(auth.api_key) do
       fun.(auth.api_key, api_key)
     else
       _ -> HTTP.send_json(conn, 401, %{error: "Invalid API key"})

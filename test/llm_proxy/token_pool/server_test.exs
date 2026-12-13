@@ -1,17 +1,38 @@
 defmodule LLMProxy.TokenPool.ServerTest do
-  use ExUnit.Case
+  use ExUnit.Case, parameterize: [%{storage: :bundled}, %{storage: :custom}]
 
   alias LLMProxy.Providers.{OpenAICodex, Result}
+  alias LLMProxy.ProviderUsage.Server.State, as: UsageState
   alias LLMProxy.ProviderUsage.Snapshot
-  alias LLMProxy.Schemas.ProviderTokenCooldown
+  alias LLMProxy.Schemas.{ProviderToken, ProviderTokenCooldown}
   alias LLMProxy.Storage
   alias LLMProxy.Storage.Repo
   alias LLMProxy.TestSupport
+  alias LLMProxy.TokenPool.Cache
   alias LLMProxy.TokenPool.Cooldown
   alias LLMProxy.TokenPool.Server
   alias ReqLLM.Error.API.Request, as: APIRequestError
 
-  setup do
+  defmodule CustomStorage do
+    defdelegate add_token(provider, kind, token, opts), to: Storage.Ecto
+    defdelegate remove_token(id), to: Storage.Ecto
+    defdelegate set_token_enabled(id, enabled), to: Storage.Ecto
+    defdelegate update_token_oauth(id, attrs), to: Storage.Ecto
+    defdelegate update_token_proxy(id, proxy), to: Storage.Ecto
+  end
+
+  setup %{storage: storage} do
+    if storage == :custom do
+      original = Application.get_env(:llm_proxy, :storage)
+      Application.put_env(:llm_proxy, :storage, CustomStorage)
+      restart_pool()
+
+      on_exit(fn ->
+        restore_env(:storage, original)
+        restart_pool()
+      end)
+    end
+
     original_strategy = Application.get_env(:llm_proxy, :token_selection_strategy)
 
     TestSupport.checkout_repo()
@@ -21,7 +42,7 @@ defmodule LLMProxy.TokenPool.ServerTest do
 
     on_exit(fn -> restore_env(:token_selection_strategy, original_strategy) end)
 
-    :ok
+    {:ok, cached: storage == :bundled}
   end
 
   test "prefers oauth tokens over api keys" do
@@ -37,6 +58,20 @@ defmodule LLMProxy.TokenPool.ServerTest do
 
     assert {:ok, picked} = Server.pick_token("openai", "user-1")
     assert picked.id == api_key.id
+  end
+
+  test "account and model blocks preserve fallback and distinguish an empty pool" do
+    {:ok, oauth} = Storage.add_token("openai", "oauth", "primary")
+    {:ok, key} = Storage.add_token("openai", "api-key", "secondary")
+    Server.mark_rate_limited(oauth, "a", 60_000)
+    Server.mark_rate_limited(oauth, 60_000)
+    assert {:ok, selected} = Server.pick_token("openai", "user", "a")
+    assert selected.id == key.id
+    assert {:error, :all_rate_limited} = Server.pick_token_by_kind("openai", "oauth", "user", "a")
+    Server.mark_rate_limited(key, "a", 60_000)
+    assert {:error, :all_rate_limited} = Server.pick_token("openai", "user", "a")
+    assert {:ok, selected} = Server.pick_token("openai", "user", "b")
+    assert selected.id == key.id
   end
 
   test "returns an error when no tokens exist" do
@@ -85,6 +120,30 @@ defmodule LLMProxy.TokenPool.ServerTest do
     assert picked.id == first.id
   end
 
+  test "affinity wraps to the first token when the last has a model cooldown" do
+    {:ok, first} = Storage.add_token("openai", "api-key", "first")
+    {:ok, last} = Storage.add_token("openai", "api-key", "last")
+    assert {:ok, initial} = Server.pick_token("openai", "user-2", "a")
+    assert initial.id == last.id
+    assert {:ok, _} = Server.mark_rate_limited(last, "a", 60_000)
+
+    assert {:ok, fallback} = Server.pick_token_by_kind("openai", "api-key", "user-2", "a")
+    assert fallback.id == first.id
+    assert {:ok, normal} = Server.pick_token("openai", "user-2", "b")
+    assert normal.id == last.id
+  end
+
+  test "invalid model names fail in the caller" do
+    pid = Process.whereis(Server)
+    assert_raise ArgumentError, fn -> Server.pick_token("openai", "user", "") end
+
+    assert_raise ArgumentError, fn ->
+      Server.pick_token_by_kind("openai", "oauth", "user", " ")
+    end
+
+    assert Process.whereis(Server) == pid
+  end
+
   test "fill-first picks the highest-priority enabled token deterministically" do
     Application.put_env(:llm_proxy, :token_selection_strategy, :fill_first)
 
@@ -114,12 +173,14 @@ defmodule LLMProxy.TokenPool.ServerTest do
     {:ok, primary} = Storage.add_token("openai-codex", "oauth", "primary", %{priority: 20})
     {:ok, fallback} = Storage.add_token("openai-codex", "oauth", "fallback", %{priority: 10})
 
-    Server.mark_rate_limited(primary, 25)
+    Server.mark_rate_limited(primary, 60_000)
 
     assert {:ok, picked} = Server.pick_token("openai-codex", "user-1")
     assert picked.id == fallback.id
 
-    Process.sleep(30)
+    [cooldown] = Repo.all(ProviderTokenCooldown)
+    expired = DateTime.add(DateTime.utc_now(), -1, :second)
+    {:ok, _} = Repo.update(Ecto.Changeset.change(cooldown, available_at: expired))
 
     assert {:ok, recovered} = Server.pick_token("openai-codex", "user-1")
     assert recovered.id == primary.id
@@ -252,10 +313,14 @@ defmodule LLMProxy.TokenPool.ServerTest do
     }
 
     :sys.replace_state(LLMProxy.ProviderUsage.Server, fn state ->
-      %{state | snapshots: %{preferred.id => snapshot}}
+      UsageState.put_snapshots(state, %{preferred.id => snapshot})
     end)
 
-    on_exit(fn -> :sys.replace_state(LLMProxy.ProviderUsage.Server, fn _ -> usage_state end) end)
+    on_exit(fn ->
+      :sys.replace_state(LLMProxy.ProviderUsage.Server, fn state ->
+        UsageState.put_snapshots(state, usage_state.snapshots)
+      end)
+    end)
 
     assert {:ok, %{id: id}} = Server.pick_token("openai-codex", "user-1", "codex-model")
     refute id == preferred.id
@@ -265,11 +330,121 @@ defmodule LLMProxy.TokenPool.ServerTest do
     {:ok, token} = Storage.add_token("openrouter", "api-key", "token-a")
     Server.mark_rate_limited(token, 60_000)
 
-    :ok = Supervisor.terminate_child(LLMProxy.Supervisor, Server)
-    {:ok, _pid} = Supervisor.restart_child(LLMProxy.Supervisor, Server)
+    restart_pool()
     :ok = TestSupport.allow_token_pool()
 
     assert {:error, :all_rate_limited} = Server.pick_token("openrouter", "user-1")
+  end
+
+  test "rotation, proxy changes, disabling and removal apply to the next selection" do
+    {:ok, key} = Storage.add_token("openai", "api-key", "fallback")
+    assert {:ok, %{token: "fallback"}} = Server.pick_token("openai")
+    {:ok, oauth} = Storage.add_token("openai", "oauth", "original")
+    assert {:ok, %{token: "original"}} = Server.pick_token("openai")
+
+    assert {:ok, _} =
+             Storage.update_token_oauth(oauth.id, %{token: "rotated", refresh_token: "new"})
+
+    assert {:ok, %{token: "rotated", refresh_token: "new"}} = Server.pick_token("openai")
+    assert {:ok, _} = Storage.update_token_proxy(oauth.id, "http://localhost:1234")
+    assert {:ok, %{proxy: "http://localhost:1234"}} = Server.pick_token("openai")
+    assert {:ok, _} = Storage.set_token_enabled(oauth.id, false)
+    assert {:ok, %{token: "fallback"}} = Server.pick_token("openai")
+    assert {:ok, _} = Storage.remove_token(key.id)
+    assert {:error, :no_tokens} = Server.pick_token("openai")
+    assert {:ok, _} = Storage.set_token_enabled(oauth.id, true)
+    assert {:ok, %{token: "rotated"}} = Server.pick_token("openai")
+  end
+
+  test "warm reads respect cooldowns and cache invalidation", %{cached: cached} do
+    {:ok, first} = Storage.add_token("openai", "api-key", "first")
+    {:ok, _} = Storage.add_token("openai", "api-key", "second")
+    assert {:ok, _} = Server.mark_rate_limited(first, "m", 60_000)
+    assert {:ok, %{token: "second"}} = Server.pick_token("openai", "user-1", "m")
+    assert Cache.enabled?() == cached
+
+    :sys.suspend(Server)
+
+    try do
+      assert {:ok, %{token: "second"}} = Server.pick_token("openai", "user-1", "m")
+      assert {:ok, %{token: "first"}} = Server.pick_token("openai", "user-1", "other")
+    after
+      :sys.resume(Server)
+    end
+
+    old = Cache.lookup("openai", :affinity)
+    assert :ok = Server.clear_rate_limits()
+
+    if cached do
+      assert :miss = Cache.find(old["api-key"], 0, fn _ -> true end)
+    end
+
+    assert {:ok, %{token: "first"}} = Server.pick_token("openai", "user-1", "m")
+    assert {:ok, _} = Storage.remove_token(first.id)
+    assert {:ok, %{token: "second"}} = Server.pick_token("openai", "user-1", "m")
+  end
+
+  test "cached model and account deadlines expire at the exact boundary" do
+    deadline = ~U[2026-01-01 00:00:00.000000Z]
+    model_key = Cooldown.model_key!("m")
+
+    for key <- [model_key, Cooldown.account_model_key()] do
+      assert Cache.blocked?(
+               %{key => deadline},
+               model_key,
+               DateTime.add(deadline, -1, :microsecond)
+             )
+
+      refute Cache.blocked?(%{key => deadline}, model_key, deadline)
+    end
+  end
+
+  test "priority edits and explicit invalidation refresh the ordered pool" do
+    Application.put_env(:llm_proxy, :token_selection_strategy, :fill_first)
+    {:ok, _} = Storage.add_token("openai", "oauth", "first")
+    {:ok, other} = Storage.add_token("openai", "oauth", "other")
+    assert {:ok, %{token: "first"}} = Server.pick_token("openai")
+    {:ok, updated} = Repo.update(Ecto.Changeset.change(other, priority: 10))
+    assert {:ok, %{token: "other"}} = Server.pick_token("openai")
+    {:ok, _} = Repo.configured().update(Ecto.Changeset.change(updated, enabled: false))
+    :ok = Server.invalidate_credentials()
+    assert {:ok, %{token: "first"}} = Server.pick_token("openai")
+  end
+
+  test "bulk changes cannot leave an enabled token in the pool" do
+    {:ok, _} = Storage.add_token("openai", "oauth", "first")
+    assert {:ok, _} = Server.pick_token("openai")
+    {1, _} = Repo.update_all(ProviderToken, set: [enabled: false])
+    assert {:error, :no_tokens} = Server.pick_token("openai")
+    {1, _} = Repo.update_all(Ecto.Queryable.to_query(ProviderToken), set: [enabled: true])
+    assert {:ok, _} = Server.pick_token("openai")
+    {1, _} = Repo.delete_all(ProviderToken)
+    assert {:error, :no_tokens} = Server.pick_token("openai")
+  end
+
+  test "outer transactions preserve the previous credential on rollback", %{cached: cached} do
+    {:ok, token} = Storage.add_token("openai", "oauth", "first")
+    assert {:ok, _} = Server.pick_token("openai")
+
+    attempt = fn ->
+      Repo.transaction(fn ->
+        Storage.set_token_enabled(token.id, false)
+        Repo.rollback(:cancel)
+      end)
+    end
+
+    if cached do
+      assert_raise ArgumentError, ~r/outer transaction/, attempt
+    else
+      assert {:error, :cancel} = attempt.()
+    end
+
+    assert {:ok, %{token: "first"}} = Server.pick_token("openai")
+  end
+
+  defp restart_pool do
+    :ok = Supervisor.terminate_child(LLMProxy.Supervisor, Server)
+    {:ok, _pid} = Supervisor.restart_child(LLMProxy.Supervisor, Server)
   end
 
   defp restore_env(key, nil), do: Application.delete_env(:llm_proxy, key)

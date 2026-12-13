@@ -17,15 +17,7 @@ defmodule LLMProxy.Accounting.UsageTracking do
   def track_usage(api_key, model, %Usage{} = usage, opts) do
     cost_usd = Pricing.calculate_cost(model, usage, opts[:provider])
 
-    Storage.update_key_usage(api_key, %{
-      input: usage.input_tokens,
-      output: usage.output_tokens,
-      cache_read: usage.cache_read_tokens,
-      cache_write: usage.cache_write_tokens,
-      cost_usd: cost_usd
-    })
-
-    Storage.record_usage(%{
+    attrs = %{
       key_id: api_key.id,
       model: model,
       input_tokens: usage.input_tokens,
@@ -39,8 +31,40 @@ defmodule LLMProxy.Accounting.UsageTracking do
       tags: opts[:tags],
       metadata: opts[:metadata],
       timestamp: DateTime.utc_now()
-    })
+    }
 
+    case Storage.account_usage(api_key, attrs) do
+      {:ok, _} ->
+        complete(api_key, model, usage, opts, cost_usd)
+
+      {:error, _} ->
+        report_failure(model, opts, RuntimeError.exception("usage write rejected"), [])
+    end
+  rescue
+    reason in [
+      Exqlite.Error,
+      QuackDB.Error,
+      DBConnection.ConnectionError,
+      Ecto.ConstraintError,
+      Ecto.QueryError,
+      Ecto.StaleEntryError
+    ] ->
+      report_failure(model, opts, reason, __STACKTRACE__)
+  end
+
+  defp report_failure(model, opts, reason, stacktrace) do
+    Telemetry.record_accounting_exception(
+      to_string(opts[:provider] || "unknown"),
+      model,
+      trace_id(opts),
+      reason,
+      stacktrace
+    )
+
+    :ok
+  end
+
+  defp complete(api_key, model, usage, opts, cost_usd) do
     if opts[:message_log_id] do
       Storage.update_message_usage(opts.message_log_id, %{
         input_tokens: usage.input_tokens,
@@ -53,23 +77,6 @@ defmodule LLMProxy.Accounting.UsageTracking do
     Logger.info(
       "Completed #{api_key.name} model=#{model} in=#{usage.input_tokens} out=#{usage.output_tokens} cost=$#{Float.round(cost_usd, 6)}#{duration}"
     )
-  rescue
-    reason in [
-      QuackDB.Error,
-      DBConnection.ConnectionError,
-      Ecto.ConstraintError,
-      Ecto.QueryError,
-      Ecto.StaleEntryError
-    ] ->
-      Telemetry.record_accounting_exception(
-        to_string(opts[:provider] || "unknown"),
-        model,
-        trace_id(opts),
-        reason,
-        __STACKTRACE__
-      )
-
-      :ok
   end
 
   @spec maybe_record_trace(map(), String.t(), map(), map(), Usage.t(), map()) :: term()

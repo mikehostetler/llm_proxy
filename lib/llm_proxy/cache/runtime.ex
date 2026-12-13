@@ -8,6 +8,15 @@ defmodule LLMProxy.Cache.Runtime do
   alias LLMProxy.Providers.Attempt
   alias LLMProxy.Response
 
+  @doc false
+  @spec key_for_call(Request.t(), [Attempt.t()], map()) :: String.t() | nil
+  def key_for_call(request, attempts, api_key) do
+    if Application.get_env(:llm_proxy, :guardrails, []) not in [nil, []] or
+         (Map.get(api_key, :capture_content) == true and not is_nil(adapter())) do
+      key(request, attempts)
+    end
+  end
+
   @spec key(Request.t(), [Attempt.t()]) :: String.t()
   def key(%Request{} = request, attempts) when is_list(attempts) do
     attempts = Enum.map(attempts, &attempt_key/1)
@@ -31,7 +40,7 @@ defmodule LLMProxy.Cache.Runtime do
     end
   end
 
-  @spec put(String.t(), Request.t(), Response.t(), LLMProxy.Cache.context()) :: :ok
+  @spec put(String.t() | nil, Request.t(), Response.t(), LLMProxy.Cache.context()) :: :ok
   def put(key, %Request{} = request, %Response{cacheable: true} = response, context)
       when is_binary(key) do
     if enabled?(request, context) do

@@ -6,6 +6,8 @@ config :llm_proxy,
 
 config :llm_proxy, LLMProxy.Storage.Repo.SQLite,
   database: "llm_proxy_#{config_env()}.db",
+  # SQLite serializes writes. Limit contention between concurrent charges.
+  pool_size: 4,
   priv: "priv/repo"
 
 config :llm_proxy,

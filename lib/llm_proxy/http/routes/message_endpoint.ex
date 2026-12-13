@@ -53,36 +53,23 @@ defmodule LLMProxy.HTTP.Routes.MessageEndpoint do
     end
   end
 
-  defp dispatch_provider(conn, %Request{stream: true} = request, api_key, trace_id) do
-    LLMProxy.Drain.track(:stream, HTTP.request_meta(conn, trace_id, :messages), fn ->
-      case Provider.stream_native(request, Actor.from_api_key(api_key),
+  defp dispatch_provider(conn, request, api_key, trace_id) do
+    {kind, call} =
+      if request.stream,
+        do: {:stream, &Provider.stream_native/3},
+        else: {:request, &Provider.call_native/3}
+
+    consume = &Passthrough.send_result(conn, &1, api_key, trace_id, passthrough_result_handler())
+
+    LLMProxy.Drain.track(kind, HTTP.request_meta(conn, trace_id, :messages), fn ->
+      case call.(request, Actor.from_api_key(api_key),
              route: :messages,
              trace_id: trace_id,
-             api_name: "Messages API"
+             api_name: "Messages API",
+             consume_result: consume
            ) do
-        {:ok,
-         %Result{kind: :stream, stream: stream, token: token, provider: provider, model: model}} ->
-          handle_stream(conn, provider, stream, api_key, model, token, trace_id)
-
-        {:error, reason} ->
-          handle_provider_error(conn, reason)
-      end
-    end)
-    |> handle_drain_race(conn)
-  end
-
-  defp dispatch_provider(conn, %Request{} = request, api_key, trace_id) do
-    LLMProxy.Drain.track(:request, HTTP.request_meta(conn, trace_id, :messages), fn ->
-      case Provider.call_native(request, Actor.from_api_key(api_key),
-             route: :messages,
-             trace_id: trace_id,
-             api_name: "Messages API"
-           ) do
-        {:ok, %Result{kind: :response} = result} ->
-          Passthrough.send_result(conn, result, api_key, trace_id, passthrough_result_handler())
-
-        {:error, reason} ->
-          handle_provider_error(conn, reason)
+        {:ok, sent} -> sent
+        {:error, reason} -> handle_provider_error(conn, reason)
       end
     end)
     |> handle_drain_race(conn)

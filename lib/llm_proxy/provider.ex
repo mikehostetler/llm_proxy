@@ -271,7 +271,7 @@ defmodule LLMProxy.Provider do
       LLMProxy.Config.valid_master_key?(raw_key) ->
         {:ok, Actor.from_api_key(Actor.master_key())}
 
-      api_key = LLMProxy.Storage.find_key(raw_key) ->
+      api_key = LLMProxy.Storage.authenticate(raw_key) ->
         {:ok, Actor.from_api_key(api_key)}
 
       true ->
@@ -351,8 +351,23 @@ defmodule LLMProxy.Provider do
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
-  defp with_native_lease(:stream_native, api_key, fun), do: with_stream_lease(api_key, fun)
-  defp with_native_lease(:call_native, api_key, fun), do: with_request_lease(api_key, fun)
+  # Native HTTP handlers extract and bill usage while consuming the result.
+  defp with_native_lease(function, api_key, opts, fun) do
+    case {function, opts[:consume_result]} do
+      {:stream_native, nil} ->
+        with_stream_lease(api_key, fun)
+
+      {_, nil} ->
+        with_request_lease(api_key, fun)
+
+      {_, consume} ->
+        with_request_lease(api_key, fn -> consume_native(fun, consume) end)
+    end
+  end
+
+  defp consume_native(fun, consume) do
+    with {:ok, result} <- fun.(), do: {:ok, consume.(result)}
+  end
 
   defp execute_call(provider, request, actor, api_key, upstream_model, attempts, route, opts) do
     Logger.debug(
@@ -411,7 +426,7 @@ defmodule LLMProxy.Provider do
     start = System.monotonic_time(:millisecond)
 
     trace_id = Keyword.get(opts, :trace_id) || LLMProxy.Trace.new_id()
-    cache_key = CacheRuntime.key(request, attempts)
+    cache_key = CacheRuntime.key_for_call(request, attempts, api_key)
 
     context =
       guard_context(request, actor, api_key, route, %{
@@ -432,6 +447,8 @@ defmodule LLMProxy.Provider do
       {:error, {:guardrail, _reason}} = error -> error
     end
   end
+
+  defp cache_get(nil, _request, _context), do: :miss
 
   defp cache_get(cache_key, request, context) do
     if CacheRuntime.enabled?(request, context) do
@@ -467,7 +484,7 @@ defmodule LLMProxy.Provider do
          :ok <- check_model_access(api_key, request.model),
          {:ok, [%Attempt{provider: provider, model: upstream_model} | _] = attempts} <-
            Registry.resolve_attempts(request) do
-      with_native_lease(function, api_key, fn ->
+      with_native_lease(function, api_key, opts, fn ->
         execute_native_call(
           {provider, upstream_model, attempts},
           request,

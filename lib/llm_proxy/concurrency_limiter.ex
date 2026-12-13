@@ -1,18 +1,18 @@
 defmodule LLMProxy.ConcurrencyLimiter do
   @moduledoc """
-  In-memory concurrent-request admission for LLMProxy API keys.
+  Concurrent-request admission for LLMProxy API keys.
 
   Add `LLMProxy.Limit.concurrent_requests/1` to a key's `budget_limits` to
-  enable the gate. Admission and release do not query storage. Limits apply to
-  one LLMProxy runtime instance; deployments with multiple instances must size
-  each instance accordingly.
+  enable the gate. PostgreSQL shares slots across nodes and serializes
+  dollar-budgeted requests per key. Other stores use local limits.
 
   A lease follows a stream into the process that consumes it. The lease is
   released when the request or stream ends, when stream enumeration halts, or
   when the process that owns the lease exits.
   """
 
-  alias LLMProxy.ConcurrencyLimiter.{Lease, Server}
+  alias LLMProxy.ConcurrencyLimiter.{Lease, Postgres, Server}
+  alias LLMProxy.Storage.Repo
 
   defmodule Lease do
     @moduledoc """
@@ -22,10 +22,11 @@ defmodule LLMProxy.ConcurrencyLimiter do
     """
 
     @enforce_keys [:ref, :key_id, :limit]
-    defstruct [:ref, :key_id, :limit]
+    defstruct [:ref, :key_id, :limit, :slot]
 
     @type t :: %__MODULE__{
             ref: reference(),
+            slot: String.t() | nil,
             key_id: String.t(),
             limit: non_neg_integer()
           }
@@ -64,17 +65,52 @@ defmodule LLMProxy.ConcurrencyLimiter do
   @doc """
   Tries to acquire one request lease for an API key.
 
-  Keys without a concurrent-request limit receive an unlimited no-op lease.
+  Keys without an applicable limit receive an unlimited no-op lease.
   """
   @spec acquire(map(), pid()) ::
           {:ok, lease()} | {:error, {:limit_exceeded, non_neg_integer()}}
   def acquire(api_key, owner \\ self())
 
   def acquire(%{id: key_id} = api_key, owner) when is_pid(owner) do
-    case LLMProxy.Limit.concurrent_request_limit(api_key) do
-      nil -> {:ok, :unlimited}
-      limit -> Server.acquire(to_string(key_id), limit, owner)
+    limit = LLMProxy.Limit.concurrent_request_limit(api_key)
+    budget? = LLMProxy.Limit.dollar_budget?(api_key)
+
+    cond do
+      is_nil(limit) and not budget? ->
+        {:ok, :unlimited}
+
+      Repo.shared_postgres?() ->
+        acquire_shared(to_string(key_id), if(budget?, do: min(limit || 1, 1), else: limit), owner)
+
+      is_nil(limit) ->
+        {:ok, :unlimited}
+
+      true ->
+        Server.acquire(to_string(key_id), limit, owner, nil)
     end
+  end
+
+  defp acquire_shared(id, limit, owner) do
+    slot = Ecto.UUID.generate()
+
+    with {:ok, lease} <- Server.acquire(id, limit, owner, slot) do
+      reserve(lease)
+    end
+  end
+
+  defp reserve(lease) do
+    case Postgres.reserve(lease.key_id, lease.limit, lease.slot) do
+      {:ok, _} ->
+        {:ok, lease}
+
+      {:error, _} ->
+        Server.reject(lease)
+        {:error, {:limit_exceeded, lease.limit}}
+    end
+  catch
+    kind, reason ->
+      Server.reject(lease)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   @doc "Runs a non-streaming request while holding its configured lease."
@@ -98,7 +134,11 @@ defmodule LLMProxy.ConcurrencyLimiter do
   @doc "Releases a request lease. Repeated release calls are safe."
   @spec release(lease()) :: :ok
   def release(:unlimited), do: :ok
-  def release(%Lease{} = lease), do: Server.release(lease)
+
+  def release(%Lease{} = lease) do
+    Postgres.release(lease.slot)
+    Server.release(lease)
+  end
 
   @doc """
   Wraps a stream so its lease follows the consumer and is always released.

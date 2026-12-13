@@ -100,14 +100,8 @@ defmodule LLMProxy.Limit do
 
   @spec check(map()) :: :ok | {:error, String.t()}
   def check(%{budget_limits: limits, id: key_id}) do
-    limits
-    |> normalize_all()
-    |> Enum.reduce_while(:ok, fn limit, :ok ->
-      case check_limit(key_id, limit) do
-        :ok -> {:cont, :ok}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
+    limits = normalize_all(limits) |> Enum.reject(&(&1.metric == :concurrent_requests))
+    check_windows(limits, key_id, %{})
   end
 
   def check(_key), do: :ok
@@ -115,8 +109,7 @@ defmodule LLMProxy.Limit do
   @doc """
   Returns the most restrictive concurrent-request limit for an API key.
 
-  Concurrent limits do not use a stored usage window. Runtime admission uses
-  this value without a storage query.
+  This reads the configured limit only. PostgreSQL admission also checks shared slots.
   """
   @spec concurrent_request_limit(map()) :: non_neg_integer() | nil
   def concurrent_request_limit(%{budget_limits: limits}) do
@@ -133,6 +126,14 @@ defmodule LLMProxy.Limit do
   end
 
   def concurrent_request_limit(_key), do: nil
+
+  @doc false
+  def dollar_budget?(%{max_budget_usd: max}) when is_number(max), do: true
+
+  def dollar_budget?(%{budget_limits: [_ | _] = limits}),
+    do: Enum.any?(normalize_all(limits), &(&1.metric == :cost_usd))
+
+  def dollar_budget?(_), do: false
 
   @spec normalize(term()) :: {:ok, [t()]} | {:error, String.t()}
   def normalize(nil), do: {:ok, []}
@@ -228,46 +229,41 @@ defmodule LLMProxy.Limit do
   defp normalize_concurrent_max(max) when is_integer(max) and max >= 0, do: {:ok, max}
   defp normalize_concurrent_max(_max), do: {:error, "invalid concurrent max"}
 
-  defp check_limit(_key_id, %__MODULE__{metric: :concurrent_requests}), do: :ok
+  defp check_windows([], _key_id, _totals), do: :ok
 
-  defp check_limit(key_id, %__MODULE__{} = limit) do
-    usage = usage(key_id, limit.metric, Map.fetch!(@window_ms, limit.window))
+  defp check_windows([limit | rest] = limits, key_id, totals) do
+    window = limit.window
+
+    totals =
+      Map.put_new_lazy(totals, window, fn ->
+        metrics = for %{window: ^window, metric: metric} <- limits, do: metric
+        window_usage(key_id, Map.fetch!(@window_ms, window), metrics)
+      end)
+
+    usage = Map.fetch!(totals[window], limit.metric)
 
     if usage >= limit.max do
       {:error,
-       "#{limit.metric} limit exceeded for #{limit.window} (#{format_usage(usage)}/#{format_usage(limit.max)})"}
+       "#{limit.metric} limit exceeded for #{window} (#{format_usage(usage)}/#{format_usage(limit.max)})"}
     else
-      :ok
+      check_windows(rest, key_id, totals)
     end
   end
 
-  defp usage(key_id, metric, window_ms) do
+  @doc false
+  def window_usage(key_id, window_ms, metrics) do
     since = DateTime.add(DateTime.utc_now(), -window_ms, :millisecond)
+    metrics = Map.new(metrics, fn metric -> {metric, aggregate(metric)} end)
 
     UsageLog
     |> where([u], u.key_id == ^key_id and u.timestamp >= ^since)
-    |> select_metric(metric)
+    |> select(^metrics)
     |> Repo.one()
-    |> case do
-      nil -> 0
-      value -> value
-    end
   end
 
-  defp select_metric(query, :requests), do: select(query, [u], count(u.id))
-  defp select_metric(query, :cost_usd), do: select(query, [u], coalesce(sum(u.cost_usd), 0.0))
-
-  defp select_metric(query, :input_tokens),
-    do: select(query, [u], coalesce(sum(u.input_tokens), 0))
-
-  defp select_metric(query, :output_tokens),
-    do: select(query, [u], coalesce(sum(u.output_tokens), 0))
-
-  defp select_metric(query, :cache_read_tokens),
-    do: select(query, [u], coalesce(sum(u.cache_read_tokens), 0))
-
-  defp select_metric(query, :cache_write_tokens),
-    do: select(query, [u], coalesce(sum(u.cache_write_tokens), 0))
+  defp aggregate(:requests), do: dynamic([u], count(u.id))
+  defp aggregate(:cost_usd), do: dynamic([u], coalesce(sum(u.cost_usd), 0.0))
+  defp aggregate(metric), do: dynamic([u], coalesce(sum(field(u, ^metric)), 0))
 
   defp get(map, atom_key, string_key), do: Map.get(map, atom_key, Map.get(map, string_key))
 

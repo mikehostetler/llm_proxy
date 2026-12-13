@@ -3,7 +3,7 @@ defmodule LLMProxy.ConcurrencyLimiter.Server do
 
   use GenServer
 
-  alias LLMProxy.ConcurrencyLimiter.Lease
+  alias LLMProxy.ConcurrencyLimiter.{Lease, Postgres}
 
   defstruct leases: %{},
             monitors: %{},
@@ -17,14 +17,16 @@ defmodule LLMProxy.ConcurrencyLimiter.Server do
     GenServer.start_link(__MODULE__, %__MODULE__{}, Keyword.put_new(opts, :name, __MODULE__))
   end
 
-  @spec acquire(String.t(), non_neg_integer(), pid()) ::
+  @spec acquire(String.t(), non_neg_integer(), pid(), String.t() | nil) ::
           {:ok, Lease.t()} | {:error, {:limit_exceeded, non_neg_integer()}}
-  def acquire(key_id, limit, owner) do
-    GenServer.call(__MODULE__, {:acquire, key_id, limit, owner})
+  def acquire(key_id, limit, owner, slot) do
+    GenServer.call(__MODULE__, {:acquire, key_id, limit, owner, slot})
   end
 
   @spec release(Lease.t()) :: :ok
   def release(%Lease{ref: ref}), do: GenServer.call(__MODULE__, {:release, ref})
+
+  def reject(%Lease{ref: ref}), do: GenServer.call(__MODULE__, {:reject, ref})
 
   @spec transfer(Lease.t(), pid()) :: :ok | {:error, :released}
   def transfer(%Lease{ref: ref}, owner) do
@@ -38,10 +40,13 @@ defmodule LLMProxy.ConcurrencyLimiter.Server do
   def status(key_id), do: GenServer.call(__MODULE__, {:status, key_id})
 
   @impl true
-  def init(%__MODULE__{} = state), do: {:ok, state}
+  def init(%__MODULE__{} = state) do
+    Postgres.init()
+    {:ok, state}
+  end
 
   @impl true
-  def handle_call({:acquire, key_id, limit, owner}, _from, state) do
+  def handle_call({:acquire, key_id, limit, owner, slot}, _from, state) do
     active = Map.get(state.active_by_key, key_id, 0)
 
     if active >= limit do
@@ -50,8 +55,8 @@ defmodule LLMProxy.ConcurrencyLimiter.Server do
       ref = make_ref()
       monitor = Process.monitor(owner)
 
-      lease = %Lease{ref: ref, key_id: key_id, limit: limit}
-      lease_state = %{key_id: key_id, owner: owner, monitor: monitor}
+      lease = %Lease{ref: ref, key_id: key_id, limit: limit, slot: slot}
+      lease_state = %{key_id: key_id, owner: owner, monitor: monitor, slot: slot}
 
       state = %{
         state
@@ -62,6 +67,22 @@ defmodule LLMProxy.ConcurrencyLimiter.Server do
       }
 
       {:reply, {:ok, lease}, state}
+    end
+  end
+
+  def handle_call({:reject, ref}, _from, state) do
+    if Map.has_key?(state.leases, ref) do
+      removed = remove_lease(state, ref, true)
+
+      {:reply, :ok,
+       %{
+         removed
+         | admitted: state.admitted - 1,
+           released: state.released,
+           rejected: state.rejected + 1
+       }}
+    else
+      {:reply, :ok, state}
     end
   end
 
@@ -109,6 +130,11 @@ defmodule LLMProxy.ConcurrencyLimiter.Server do
   end
 
   @impl true
+  def handle_info({:retry_release, slot}, state) do
+    Task.start(fn -> Postgres.release(slot) end)
+    {:noreply, state}
+  end
+
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state) do
     case Map.fetch(state.monitors, monitor) do
       {:ok, ref} -> {:noreply, remove_lease(state, ref, false)}
@@ -123,6 +149,10 @@ defmodule LLMProxy.ConcurrencyLimiter.Server do
 
       {lease, leases} ->
         if demonitor?, do: Process.demonitor(lease.monitor, [:flush])
+
+        if not demonitor? and lease.slot != nil do
+          Task.start(fn -> Postgres.release(lease.slot) end)
+        end
 
         %{
           state

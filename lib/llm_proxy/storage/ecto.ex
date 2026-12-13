@@ -4,7 +4,8 @@ defmodule LLMProxy.Storage.Ecto do
   """
 
   alias LLMProxy.Provider.TokenCodec
-  alias LLMProxy.Storage.{Repo, SQL}
+  alias LLMProxy.Storage.{JSON, Repo, SQL}
+  alias LLMProxy.TokenPool.{Auth, Cache}
 
   alias LLMProxy.Schemas.{
     ApiKey,
@@ -39,6 +40,15 @@ defmodule LLMProxy.Storage.Ecto do
     end
   end
 
+  def authenticate(raw_key) do
+    if Cache.readable?() and
+         Application.get_env(:llm_proxy, :guardrails, []) == [] do
+      Auth.lookup(hash_key(raw_key))
+    else
+      find_key(raw_key)
+    end
+  end
+
   def find_key(raw_key) do
     hash = hash_key(raw_key)
     Repo.get_by(ApiKey, hash: hash, enabled: true)
@@ -65,7 +75,7 @@ defmodule LLMProxy.Storage.Ecto do
         {:error, :not_found}
 
       key ->
-        delete_key_rows(key)
+        Cache.write(:keys, fn -> delete_key_rows(key) end)
     end
   end
 
@@ -100,8 +110,9 @@ defmodule LLMProxy.Storage.Ecto do
     cache_write = Map.get(usage, :cache_write, 0)
     cost_usd = Map.get(usage, :cost_usd, 0.0)
 
+    # This increment changes no authentication policy. Keep accounting durable.
     from(k in ApiKey, where: k.id == ^key.id)
-    |> Repo.update_all(
+    |> Repo.configured().update_all(
       inc: [
         input_tokens: input,
         output_tokens: output,
@@ -146,6 +157,95 @@ defmodule LLMProxy.Storage.Ecto do
   end
 
   # --- Usage Tracking ---
+
+  def account_usage(key, totals, attrs) do
+    repo = Repo.configured()
+
+    cond do
+      repo == Repo.SQLite ->
+        %UsageLog{}
+        |> UsageLog.changeset(attrs)
+        |> Ecto.Changeset.put_change(:charge_key, true)
+        |> Repo.insert()
+
+      postgres_charge?(repo, key) ->
+        account_postgres(attrs)
+
+      true ->
+        account_transaction(key, totals, attrs)
+    end
+  end
+
+  # Keep the Ecto transaction when the host supplies a schema prefix or custom options.
+  defp postgres_charge?(_, %{__meta__: %{prefix: prefix}}) when not is_nil(prefix), do: false
+
+  defp postgres_charge?(repo, %{id: _}) do
+    function_exported?(repo, :__adapter__, 0) and repo.__adapter__() == Ecto.Adapters.Postgres and
+      repo.default_options(:update_all) == [] and repo.default_options(:insert) == []
+  end
+
+  defp postgres_charge?(_, _), do: false
+
+  # Both writes use the same parameters and commit together. If the key
+  # disappeared, UPDATE returns no row and the INSERT has nothing to log.
+  @charge_sql """
+  WITH charged AS (
+    UPDATE api_keys SET
+      input_tokens = input_tokens + $3::integer,
+      output_tokens = output_tokens + $4::integer,
+      cache_read_tokens = cache_read_tokens + $5::integer,
+      cache_write_tokens = cache_write_tokens + $6::integer,
+      total_spend_usd = total_spend_usd + $7
+    WHERE id = $1 RETURNING id
+  )
+  INSERT INTO usage_log
+    (key_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+     cost_usd, duration_ms, ttft_ms, provider, tags, metadata, "timestamp")
+  SELECT id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13 FROM charged
+  RETURNING id
+  """
+
+  defp account_postgres(attrs) do
+    changeset = UsageLog.changeset(%UsageLog{}, attrs)
+
+    with {:ok, log} <- Ecto.Changeset.apply_action(changeset, :insert),
+         {:ok, tags} <- JSON.dump(log.tags),
+         {:ok, metadata} <- JSON.dump(log.metadata) do
+      params = [
+        log.key_id,
+        log.model,
+        log.input_tokens,
+        log.output_tokens,
+        log.cache_read_tokens,
+        log.cache_write_tokens,
+        log.cost_usd,
+        log.duration_ms,
+        log.ttft_ms,
+        log.provider,
+        tags,
+        metadata,
+        DateTime.to_naive(log.timestamp)
+      ]
+
+      case Repo.query(@charge_sql, params, cache_statement: "llm_proxy_charge") do
+        {:ok, %{rows: [[id]]}} -> {:ok, Ecto.put_meta(%{log | id: id}, state: :loaded)}
+        {:ok, %{rows: []}} -> {:error, :missing_key}
+        {:error, _} = error -> error
+      end
+    end
+  end
+
+  defp account_transaction(key, totals, attrs) do
+    Repo.transaction(fn ->
+      with {1, _} <- update_key_usage(key, totals),
+           {:ok, record} <- record_usage(attrs) do
+        record
+      else
+        {:error, reason} -> Repo.rollback(reason)
+        _ -> Repo.rollback(:missing_key)
+      end
+    end)
+  end
 
   def record_usage(attrs) do
     %UsageLog{}
@@ -192,8 +292,10 @@ defmodule LLMProxy.Storage.Ecto do
       )
       |> Repo.one()
 
-    input = result.input
-    cache_read = result.cache_read
+    cache_ratio(result.input, result.cache_read)
+  end
+
+  defp cache_ratio(input, cache_read) do
     total = input + cache_read
 
     ratio = if total > 0, do: cache_read / total, else: 1.0
@@ -203,114 +305,89 @@ defmodule LLMProxy.Storage.Ecto do
   # --- Quota Checking ---
 
   def check_quota(key) do
-    with :ok <- LLMProxy.Limit.check(key),
-         :ok <- check_budget(key),
-         :ok <- check_4h_token_quota(key),
-         :ok <- check_week_token_quota(key),
-         :ok <- check_4h_message_quota(key),
-         :ok <- check_week_message_quota(key) do
-      check_cache_ratio(key)
+    with :ok <- LLMProxy.Limit.check(key) do
+      check_usage_quotas(key)
     end
   end
 
-  defp check_budget(%{max_budget_usd: nil}), do: :ok
+  # Share each window only within this check. Admission after a row lock
+  # must read current usage again.
+  defp check_usage_quotas(%{
+         quota_4h_input: nil,
+         quota_4h_output: nil,
+         quota_4h_messages: nil,
+         quota_week_input: nil,
+         quota_week_output: nil,
+         quota_week_messages: nil,
+         max_budget_usd: nil,
+         min_cache_ratio: nil
+       }),
+       do: :ok
 
-  defp check_budget(key) do
-    spend = get_budget_spend(key)
-
-    if spend >= key.max_budget_usd do
-      {:error,
-       "Budget exceeded ($#{Float.round(spend, 2)}/$#{Float.round(key.max_budget_usd, 2)})"}
-    else
-      :ok
+  defp check_usage_quotas(key) do
+    with :ok <- check_lifetime_budget(key),
+         four = four_hour_usage(key),
+         :ok <- check_budget(four[:cost_usd], key.max_budget_usd),
+         week = weekly_usage(key),
+         :ok <- check_budget(week[:cost_usd], key.max_budget_usd),
+         :ok <- check_max(four[:input_tokens], key.quota_4h_input, "4h input"),
+         :ok <- check_max(four[:output_tokens], key.quota_4h_output, "4h output"),
+         :ok <- check_max(week[:input_tokens], key.quota_week_input, "Weekly input"),
+         :ok <- check_max(week[:output_tokens], key.quota_week_output, "Weekly output"),
+         :ok <- check_max(four[:requests], key.quota_4h_messages, "4h message"),
+         :ok <- check_max(week[:requests], key.quota_week_messages, "Weekly message") do
+      check_cache_ratio(key, four)
     end
   end
 
-  defp get_budget_spend(%{budget_period: period} = key) when period in ["4h", "week"] do
-    window_ms =
-      case period do
-        "4h" -> LLMProxy.Config.usage_window_4h_ms()
-        "week" -> LLMProxy.Config.usage_window_week_ms()
-      end
-
-    result =
-      from(u in UsageLog,
-        where:
-          u.key_id == ^key.id and
-            u.timestamp >= ^window_start(window_ms),
-        select: coalesce(sum(u.cost_usd), 0.0)
-      )
-      |> Repo.one()
-
-    result || 0.0
+  defp four_hour_usage(key) do
+    quota_usage(key.id, LLMProxy.Config.usage_window_4h_ms(),
+      input_tokens: key.quota_4h_input || key.min_cache_ratio,
+      output_tokens: key.quota_4h_output,
+      requests: key.quota_4h_messages,
+      cache_read_tokens: key.min_cache_ratio,
+      cost_usd: window_budget(key, "4h")
+    )
   end
 
-  defp get_budget_spend(key) do
-    key.total_spend_usd || 0.0
+  defp weekly_usage(key) do
+    quota_usage(key.id, LLMProxy.Config.usage_window_week_ms(),
+      input_tokens: key.quota_week_input,
+      output_tokens: key.quota_week_output,
+      requests: key.quota_week_messages,
+      cost_usd: window_budget(key, "week")
+    )
   end
 
-  defp check_4h_token_quota(%{quota_4h_input: nil, quota_4h_output: nil}), do: :ok
+  defp window_budget(%{budget_period: period, max_budget_usd: max}, period), do: max
+  defp window_budget(_, _), do: nil
 
-  defp check_4h_token_quota(key) do
-    usage = get_usage_in_window(key.id, LLMProxy.Config.usage_window_4h_ms())
+  defp check_lifetime_budget(%{max_budget_usd: nil}), do: :ok
+  defp check_lifetime_budget(%{budget_period: period}) when period in ["4h", "week"], do: :ok
 
-    cond do
-      key.quota_4h_input && usage.input >= key.quota_4h_input ->
-        {:error, "4h input quota exceeded (#{usage.input}/#{key.quota_4h_input})"}
+  defp check_lifetime_budget(key),
+    do: check_budget(key.total_spend_usd || 0.0, key.max_budget_usd)
 
-      key.quota_4h_output && usage.output >= key.quota_4h_output ->
-        {:error, "4h output quota exceeded (#{usage.output}/#{key.quota_4h_output})"}
+  defp check_budget(nil, _), do: :ok
+  defp check_budget(spend, max) when spend < max, do: :ok
 
-      true ->
-        :ok
-    end
+  defp check_budget(spend, max) do
+    {:error, "Budget exceeded ($#{Float.round(spend, 2)}/$#{Float.round(max, 2)})"}
   end
 
-  defp check_week_token_quota(%{quota_week_input: nil, quota_week_output: nil}), do: :ok
-
-  defp check_week_token_quota(key) do
-    usage = get_usage_in_window(key.id, LLMProxy.Config.usage_window_week_ms())
-
-    cond do
-      key.quota_week_input && usage.input >= key.quota_week_input ->
-        {:error, "Weekly input quota exceeded (#{usage.input}/#{key.quota_week_input})"}
-
-      key.quota_week_output && usage.output >= key.quota_week_output ->
-        {:error, "Weekly output quota exceeded (#{usage.output}/#{key.quota_week_output})"}
-
-      true ->
-        :ok
-    end
+  defp quota_usage(id, window_ms, limits) do
+    metrics = for {metric, max} <- limits, not is_nil(max), do: metric
+    if metrics == [], do: %{}, else: LLMProxy.Limit.window_usage(id, window_ms, metrics)
   end
 
-  defp check_4h_message_quota(%{quota_4h_messages: nil}), do: :ok
+  defp check_max(_, nil, _), do: :ok
+  defp check_max(usage, max, _) when usage < max, do: :ok
+  defp check_max(usage, max, label), do: {:error, "#{label} quota exceeded (#{usage}/#{max})"}
 
-  defp check_4h_message_quota(key) do
-    count = get_message_count_in_window(key.id, LLMProxy.Config.usage_window_4h_ms())
+  defp check_cache_ratio(%{min_cache_ratio: nil}, _), do: :ok
 
-    if count >= key.quota_4h_messages do
-      {:error, "4h message quota exceeded (#{count}/#{key.quota_4h_messages})"}
-    else
-      :ok
-    end
-  end
-
-  defp check_week_message_quota(%{quota_week_messages: nil}), do: :ok
-
-  defp check_week_message_quota(key) do
-    count = get_message_count_in_window(key.id, LLMProxy.Config.usage_window_week_ms())
-
-    if count >= key.quota_week_messages do
-      {:error, "Weekly message quota exceeded (#{count}/#{key.quota_week_messages})"}
-    else
-      :ok
-    end
-  end
-
-  defp check_cache_ratio(%{min_cache_ratio: nil}), do: :ok
-
-  defp check_cache_ratio(key) do
-    {ratio, total} = get_cache_ratio_in_window(key.id, LLMProxy.Config.usage_window_4h_ms())
+  defp check_cache_ratio(key, usage) do
+    {ratio, total} = cache_ratio(usage.input_tokens, usage.cache_read_tokens)
 
     if total >= @min_tokens_for_ratio_check and ratio < key.min_cache_ratio do
       pct = Float.round(ratio * 100, 1)
@@ -414,13 +491,15 @@ defmodule LLMProxy.Storage.Ecto do
   end
 
   def remove_token(id) do
-    case Repo.get(ProviderToken, id) do
-      nil ->
-        {:error, :not_found}
+    Cache.write(fn ->
+      case Repo.get(ProviderToken, id) do
+        nil ->
+          {:error, :not_found}
 
-      token ->
-        delete_provider_token(token)
-    end
+        token ->
+          delete_provider_token(token)
+      end
+    end)
   end
 
   defp delete_provider_token(%ProviderToken{id: id} = token) do
@@ -463,6 +542,29 @@ defmodule LLMProxy.Storage.Ecto do
   end
 
   def seed_tokens_from_env(entries) do
+    repo = Repo.configured()
+
+    if function_exported?(repo, :__adapter__, 0) and repo.__adapter__() == Ecto.Adapters.Postgres do
+      # Concurrent boots must check for existing secrets after the first
+      # writer commits. Encoded secrets need not have identical ciphertext.
+      seed_postgres(repo, entries)
+    else
+      seed_entries(entries)
+    end
+  end
+
+  defp seed_postgres(repo, entries) do
+    with {:ok, :ok} <- repo.transact(fn -> seed_locked(entries) end), do: :ok
+  end
+
+  defp seed_locked(entries) do
+    with {:ok, _} <- Repo.query("SELECT pg_advisory_xact_lock(hashtext('llm_proxy.seed_tokens'))"),
+         :ok <- seed_entries(entries) do
+      {:ok, :ok}
+    end
+  end
+
+  defp seed_entries(entries) do
     Enum.reduce_while(entries, :ok, fn entry, :ok ->
       case seed_token_entry(entry) do
         :ok -> {:cont, :ok}
@@ -480,6 +582,7 @@ defmodule LLMProxy.Storage.Ecto do
     with {:ok, existing} <- decoded_token_set(stored) do
       tokens
       |> Enum.map(&normalize_seed_token/1)
+      |> Enum.uniq_by(& &1.token)
       |> Enum.reject(&MapSet.member?(existing, &1.token))
       |> insert_seed_tokens(provider, kind)
     end

@@ -88,6 +88,21 @@ defmodule LLMProxy.CacheTest do
     :ok
   end
 
+  test "skip hashing only when neither cache nor guardrails need a key" do
+    alias LLMProxy.Cache.Runtime
+    request = %LLMProxy.Protocol.Request{model: "test"}
+    expected = Runtime.key(request, [])
+    original = Application.get_env(:llm_proxy, :guardrails, [])
+    on_exit(fn -> Application.put_env(:llm_proxy, :guardrails, original) end)
+    Application.put_env(:llm_proxy, :guardrails, [])
+    assert Runtime.key_for_call(request, [], %{capture_content: true}) == expected
+    assert Runtime.key_for_call(request, [], %{capture_content: false}) == nil
+    Application.delete_env(:llm_proxy, :cache)
+    assert Runtime.key_for_call(request, [], %{capture_content: true}) == nil
+    Application.put_env(:llm_proxy, :guardrails, [__MODULE__])
+    assert Runtime.key_for_call(request, [], %{}) == expected
+  end
+
   test "caches non-stream provider responses by normalized request" do
     {:ok, key, _raw_key} =
       Storage.create_key("cache-user", %{capture_content: true})

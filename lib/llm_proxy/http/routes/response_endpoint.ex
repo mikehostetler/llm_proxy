@@ -58,35 +58,23 @@ defmodule LLMProxy.HTTP.Routes.ResponseEndpoint do
 
   defp responses_stream?(%Request{} = request), do: normalize_stream(request).stream
 
-  defp dispatch_provider(conn, %Request{stream: true} = request, api_key, trace_id) do
-    LLMProxy.Drain.track(:stream, HTTP.request_meta(conn, trace_id, :responses), fn ->
-      case Provider.stream_native(request, Actor.from_api_key(api_key),
+  defp dispatch_provider(conn, request, api_key, trace_id) do
+    {kind, call} =
+      if request.stream,
+        do: {:stream, &Provider.stream_native/3},
+        else: {:request, &Provider.call_native/3}
+
+    consume = &Passthrough.send_result(conn, &1, api_key, trace_id, passthrough_result_handler())
+
+    LLMProxy.Drain.track(kind, HTTP.request_meta(conn, trace_id, :responses), fn ->
+      case call.(request, Actor.from_api_key(api_key),
              route: :responses,
              trace_id: trace_id,
-             api_name: "Responses API"
+             api_name: "Responses API",
+             consume_result: consume
            ) do
-        {:ok, %Result{kind: :stream} = result} ->
-          Passthrough.send_result(conn, result, api_key, trace_id, passthrough_result_handler())
-
-        {:error, reason} ->
-          handle_provider_error(conn, reason)
-      end
-    end)
-    |> handle_drain_race(conn)
-  end
-
-  defp dispatch_provider(conn, %Request{} = request, api_key, trace_id) do
-    LLMProxy.Drain.track(:request, HTTP.request_meta(conn, trace_id, :responses), fn ->
-      case Provider.call_native(request, Actor.from_api_key(api_key),
-             route: :responses,
-             trace_id: trace_id,
-             api_name: "Responses API"
-           ) do
-        {:ok, %Result{kind: :response} = result} ->
-          Passthrough.send_result(conn, result, api_key, trace_id, passthrough_result_handler())
-
-        {:error, reason} ->
-          handle_provider_error(conn, reason)
+        {:ok, sent} -> sent
+        {:error, reason} -> handle_provider_error(conn, reason)
       end
     end)
     |> handle_drain_race(conn)

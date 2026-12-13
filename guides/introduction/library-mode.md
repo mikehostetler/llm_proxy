@@ -190,3 +190,68 @@ The module implements `LLMProxy.Storage.Adapter`. Keep provider execution indepe
 - [Governance and Observability](../features/governance-and-observability.md)
 - [Admin Integration](../features/admin-integration.md)
 - [Architecture](../internals/architecture.md)
+
+## Erlang clusters
+
+Run one LLMProxy supervision tree on each host application node. Use
+a shared PostgreSQL primary and the same schema. Start the host repo
+before LLMProxy on each node. Run migrations once before starting traffic.
+Keep the routing configuration, master key and token keyring consistent.
+Use the [PostgreSQL credential cache](../features/providers-and-routing.md#postgresql-credential-cache)
+with its triggers in place. Bundled databases are for single writers.
+
+The host application manages Erlang distribution, discovery and load
+balancing. Give each node a unique, stable name for
+[slot recovery](../features/governance-and-observability.md#recovering-request-slots).
+Only reuse the name after the old VM stops. Use a private network, a shared
+secret cookie and TLS distribution across hosts. The standalone release
+template disables distribution by default. Do not expose Erlang distribution
+or the admin socket to public clients.
+
+| Scope | Behavior |
+|---|---|
+| PostgreSQL | API keys, provider credentials, cooldowns, request slots, usage logs and key totals are shared. Credential invalidation continues during an Erlang network split if both nodes can reach the primary. |
+| Each node | ETS, drain mode, health counters, circuit breakers, route selection and provider usage polling run locally. |
+| Each request | A completed charge updates totals and inserts a usage row atomically. [PostgreSQL admission](../features/governance-and-observability.md#postgresql-admission) serializes requests per dollar-budgeted key. One request can exceed the remaining balance. |
+
+PostgreSQL serializes environment token seeding at startup with a transaction
+advisory lock. Use the default READ COMMITTED isolation level. Remove old
+seeds from every deployment before rotating or deleting credentials. A
+restarted node with an old seed can add it again. For database-managed
+credentials, omit seeds after provisioning. Store each Codex account once.
+When a credential needs refresh, the proxy locks its PostgreSQL row and
+reads it again. A waiter reuses the new credential. The lock holds one
+connection during the OAuth exchange. A provider rotation followed by a
+failed database commit can require a new sign-in.
+
+For a rolling replacement, remove the target node from traffic. From a
+trusted connected node, drain it and wait for active requests to finish.
+
+```elixir
+:erpc.call(target, LLMProxy.Drain, :start, [])
+:erpc.call(target, LLMProxy.Drain, :await_empty, [30_000], 35_000)
+```
+
+Proceed only after `:ok`. Start the replacement, check its readiness and
+restore traffic. A node failure can interrupt an active stream.
+
+### Verify locally
+
+Use a disposable PostgreSQL server with a private Unix socket. Set
+`PGHOST` to its absolute socket directory and set `PGUSER` and `PGPORT`.
+Choose an unused private EPMD port. From the project root run the following
+commands with test configuration and no provider secrets.
+
+```sh
+export ERL_EPMD_PORT=44637 ERL_EPMD_ADDRESS=127.0.0.1
+export PGDATABASE=llmbench_$(openssl rand -hex 6)
+createdb "$PGDATABASE"
+epmd -address 127.0.0.1 -port "$ERL_EPMD_PORT" -daemon
+LLM_PROXY_CLUSTER_TEST=1 MIX_ENV=test mix test --only e2e test/e2e/cluster_test.exs
+epmd -port "$ERL_EPMD_PORT" -kill
+```
+
+The test starts two loopback Erlang nodes and a local HTTP provider.
+It checks concurrent boot, concurrent inference, disconnect, credential
+changes, reconnect, remote drain, replacement, budget enforcement and
+billing. Dispose of the test database after verification.

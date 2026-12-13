@@ -46,6 +46,9 @@ defmodule LLMProxy.Storage.QuackDBServer do
   @spec update_repo_config(keyword()) :: :ok
   def update_repo_config(updates) do
     config = Application.get_env(:llm_proxy, QuackDBRepo, [])
-    Application.put_env(:llm_proxy, QuackDBRepo, Keyword.merge(config, updates))
+    # Concurrent DuckDB transactions that update the same key can conflict.
+    # A single checkout serializes the charge and usage log transaction.
+    config = config |> Keyword.merge(updates) |> Keyword.put_new(:pool_size, 1)
+    Application.put_env(:llm_proxy, QuackDBRepo, config)
   end
 end

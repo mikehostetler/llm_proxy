@@ -22,7 +22,7 @@ defmodule LLMProxy.Plugs.Auth do
         assign(conn, :api_key, Actor.master_key())
 
       true ->
-        case Storage.find_key(raw_key) do
+        case Storage.authenticate(raw_key) do
           nil ->
             conn |> ErrorResponse.send(401, "authentication_error", "Invalid API key") |> halt()
 

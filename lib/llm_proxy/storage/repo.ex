@@ -7,6 +7,9 @@ defmodule LLMProxy.Storage.Repo do
   internal storage boundary.
   """
 
+  alias LLMProxy.Schemas.{ApiKey, ProviderToken, ProviderTokenCooldown}
+  alias LLMProxy.TokenPool.Cache
+
   def configured do
     repo = LLMProxy.Config.repo()
 
@@ -27,6 +30,13 @@ defmodule LLMProxy.Storage.Repo do
 
   def bundled?, do: configured() in [LLMProxy.Storage.Repo.SQLite, LLMProxy.Storage.Repo.QuackDB]
 
+  def shared_postgres? do
+    repo = configured()
+
+    LLMProxy.Config.storage() == LLMProxy.Storage.Ecto and
+      function_exported?(repo, :__adapter__, 0) and repo.__adapter__() == Ecto.Adapters.Postgres
+  end
+
   def adapter, do: configured().__adapter__()
   def config, do: configured().config()
 
@@ -34,17 +44,38 @@ defmodule LLMProxy.Storage.Repo do
     do: configured().aggregate(queryable, aggregate, field, opts)
 
   def all(queryable, opts \\ []), do: configured().all(queryable, opts)
-  def delete(struct, opts \\ []), do: configured().delete(struct, opts)
-  def delete_all(queryable, opts \\ []), do: configured().delete_all(queryable, opts)
+
+  def delete(struct, opts \\ []),
+    do: write(struct, fn -> configured().delete(struct, opts) end)
+
+  def delete_all(queryable, opts \\ []),
+    do: write(queryable, fn -> configured().delete_all(queryable, opts) end)
+
   def get(queryable, id, opts \\ []), do: configured().get(queryable, id, opts)
   def get_by(queryable, clauses, opts \\ []), do: configured().get_by(queryable, clauses, opts)
-  def insert(changeset, opts \\ []), do: configured().insert(changeset, opts)
+
+  def insert(changeset, opts \\ []),
+    do: write(changeset, fn -> configured().insert(changeset, opts) end)
+
   def one(queryable, opts \\ []), do: configured().one(queryable, opts)
   def query(sql, params \\ [], opts \\ []), do: configured().query(sql, params, opts)
   def rollback(value), do: configured().rollback(value)
   def transaction(fun_or_multi, opts \\ []), do: configured().transaction(fun_or_multi, opts)
-  def update(changeset, opts \\ []), do: configured().update(changeset, opts)
+
+  def update(changeset, opts \\ []),
+    do: write(changeset, fn -> configured().update(changeset, opts) end)
 
   def update_all(queryable, updates, opts \\ []),
-    do: configured().update_all(queryable, updates, opts)
+    do: write(queryable, fn -> configured().update_all(queryable, updates, opts) end)
+
+  # Admin changesets and bulk edits can bypass the higher-level storage API.
+  defp write(%Ecto.Changeset{data: data}, fun), do: write(data, fun)
+  defp write(%Ecto.Query{from: %{source: {_, schema}}}, fun), do: write(schema, fun)
+  defp write(%schema{}, fun), do: write(schema, fun)
+
+  defp write(schema, fun) when schema in [ProviderToken, ProviderTokenCooldown],
+    do: Cache.write(fun)
+
+  defp write(ApiKey, fun), do: Cache.write(:keys, fun)
+  defp write(_, fun), do: fun.()
 end

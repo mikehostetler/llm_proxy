@@ -24,15 +24,23 @@ defmodule LLMProxy.Storage.QuackDBServerTest do
            ) == [endpoint: "quack:localhost:9494", database: ":memory:"]
   end
 
-  test "update_repo_config/1 adds generated server credentials without dropping repo options" do
+  test "the bundled server uses one connection for concurrent charges by default" do
     Application.put_env(:llm_proxy, QuackDBRepo, priv: "priv/repo")
 
     assert :ok = QuackDBServer.update_repo_config(uri: "http://[::1]:9494", token: "generated")
 
-    assert Application.get_env(:llm_proxy, QuackDBRepo) == [
-             priv: "priv/repo",
-             uri: "http://[::1]:9494",
-             token: "generated"
-           ]
+    config = Application.fetch_env!(:llm_proxy, QuackDBRepo)
+    assert config[:pool_size] == 1
+    assert config[:priv] == "priv/repo"
+    assert config[:uri] == "http://[::1]:9494"
+    assert config[:token] == "generated"
+  end
+
+  test "a server restart updates credentials and preserves explicit repo settings" do
+    Application.put_env(:llm_proxy, QuackDBRepo, pool_size: 2, token: "old")
+    assert :ok = QuackDBServer.update_repo_config(token: "new")
+    config = Application.fetch_env!(:llm_proxy, QuackDBRepo)
+    assert config[:pool_size] == 2
+    assert config[:token] == "new"
   end
 end

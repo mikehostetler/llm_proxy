@@ -110,6 +110,57 @@ cooldowns remain available for errors that do not identify a model. Cooldowns su
 restarts, never shorten an existing deadline, and expired rows are pruned when a new cooldown is
 recorded.
 
+### Local credential cache
+
+LLMProxy automatically uses ETS with its bundled SQLite or QuackDB repo
+and the built-in Ecto adapter. Use one proxy as the only credential writer
+for each bundled database. PostgreSQL can share changes
+across instances as described below. Other host repos and custom storage
+adapters keep their existing read path.
+
+The first selection for a provider and strategy loads enabled tokens and
+active cooldowns in two queries. Empty pools stay uncached. Warm reads
+check deadlines and live usage on each selection. Only the chosen token
+goes through the provider codec. The protected ETS table contains the
+stored values. All processes in the VM can read it. Use an encrypted
+codec to keep plaintext credentials out of the table.
+
+For bundled databases, use the LLMProxy storage functions to change credentials. The pool server
+clears all cached pools before it writes. A miss waits for the server.
+A request that already selected a credential can finish with it. A server
+restart discards the table. The next selection reloads it.
+
+On bundled databases, raw SQL and direct repo writes bypass invalidation. For
+offline maintenance, stop traffic, commit changes, then call
+`LLMProxy.TokenPool.Server.invalidate_credentials/0` before resuming traffic.
+There is no cross-node invalidation or periodic refresh. Use a host repo
+for independent writers or credential writes inside an outer transaction.
+Bundled storage rejects these nested writes when the cache is active.
+
+### PostgreSQL credential cache
+
+Use one writable primary and one shared schema with the built-in Ecto
+storage adapter. Run migration `20261212000002` and restart the proxy.
+Without the epoch table at startup the proxy uses live reads. The proxy
+needs SELECT and UPDATE access to `llm_proxy_credential_epoch`. Keep the
+triggers active. Do not use this cache with replicas, row-level tenant
+policies, custom query routing or session-specific schemas. All requests
+must see the same credential records. Private checkouts, transactions,
+alternate dynamic repos and nonempty default query options use live reads.
+
+The pool server checks the database version every 40 ms, even when idle.
+A successful check permits local reads for 80 ms from the start of the
+check. A version change clears both tables. A locked row or failed check
+also clears them. If the server stalls, the lease expires. Requests then
+read PostgreSQL directly and can fail if it is offline.
+
+Triggers on key policy, token and cooldown changes lock the version row
+and wait 100 ms once per transaction before commit. This serializes edits
+and lets prior leases expire on other nodes, including disconnected nodes.
+It also applies to direct SQL. Requests already admitted can finish.
+Billing counter updates do not take this lock. When adding a key policy
+column, update the trigger column list in a new migration.
+
 ## Public model aliases
 
 A readable library configuration uses model aliases and routes:

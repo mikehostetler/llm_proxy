@@ -10,9 +10,9 @@ defmodule LLMProxy.TokenPool.Server do
 
   alias LLMProxy.Provider.Credential
   alias LLMProxy.Provider.TokenCodec
-  alias LLMProxy.Schemas.{ProviderToken, ProviderTokenCooldown}
+  alias LLMProxy.Schemas.{ApiKey, ProviderToken, ProviderTokenCooldown}
   alias LLMProxy.Storage.Repo
-  alias LLMProxy.TokenPool.Cooldown
+  alias LLMProxy.TokenPool.{Auth, Cache, Cooldown, Postgres}
 
   import Bitwise
   import Ecto.Query
@@ -29,13 +29,13 @@ defmodule LLMProxy.TokenPool.Server do
   end
 
   def pick_token(provider, user_id \\ "", model \\ nil) do
-    validate_optional_model!(model)
-    GenServer.call(__MODULE__, {:pick_token, provider, user_id, model})
+    model_key = optional_model_key(model)
+    pick(provider, ["oauth", "api-key"], user_id, model_key)
   end
 
   def pick_token_by_kind(provider, kind, user_id \\ "", model \\ nil) do
-    validate_optional_model!(model)
-    GenServer.call(__MODULE__, {:pick_token_by_kind, provider, kind, user_id, model})
+    model_key = optional_model_key(model)
+    pick(provider, [kind], user_id, model_key)
   end
 
   def mark_rate_limited(token, cooldown_ms \\ nil)
@@ -55,8 +55,15 @@ defmodule LLMProxy.TokenPool.Server do
   def mark_rate_limited(%Credential{id: id}, model, cooldown_ms),
     do: persist_model_cooldown(id, model, cooldown_ms)
 
+  @doc """
+  Drops local credential snapshots after an out-of-band maintenance commit.
+  The next selection reloads its provider. This does not notify other nodes.
+  """
+  @spec invalidate_credentials() :: :ok
+  def invalidate_credentials, do: Cache.write(:all, fn -> :ok end)
+
   def clear_rate_limits do
-    Repo.delete_all(ProviderTokenCooldown)
+    Cache.write(fn -> Repo.delete_all(ProviderTokenCooldown) end)
     :ok
   end
 
@@ -64,76 +71,109 @@ defmodule LLMProxy.TokenPool.Server do
 
   @impl true
   def init(state) do
+    Cache.init()
     {:ok, state}
   end
 
   @impl true
-  def handle_call({:pick_token, provider, user_id, model}, _from, state) do
-    result = do_pick_with_fallback(provider, user_id, model, state)
-    {:reply, result, state}
+  def handle_info(:renew_credentials, state) do
+    Postgres.renew()
+    {:noreply, state}
   end
 
   @impl true
-  def handle_call({:pick_token_by_kind, provider, kind, user_id, model}, _from, state) do
-    case do_pick_by_kind(provider, kind, user_id, model, state) do
-      {:ok, token} -> {:reply, {:ok, token}, state}
-      {:error, reason} -> {:reply, {:error, reason}, state}
-      :none -> {:reply, {:error, :no_tokens}, state}
-      :all_rate_limited -> {:reply, {:error, :all_rate_limited}, state}
-    end
-  end
-
-  # Private
-
-  defp do_pick_with_fallback(provider, user_id, model, state) do
-    case do_pick_oauth(provider, user_id, model, state) do
-      {:ok, token} -> {:ok, token}
-      {:error, _reason} = error -> error
-      oauth_status -> pick_api_key_after_oauth(provider, user_id, model, state, oauth_status)
-    end
-  end
-
-  defp pick_api_key_after_oauth(provider, user_id, model, state, oauth_status) do
-    case do_pick_by_kind(provider, "api-key", user_id, model, state) do
-      {:ok, token} -> {:ok, token}
-      {:error, _reason} = error -> error
-      api_key_status -> fallback_error(oauth_status, api_key_status)
-    end
-  end
-
-  defp fallback_error(:all_rate_limited, :none), do: {:error, :all_rate_limited}
-  defp fallback_error(_oauth_status, :none), do: {:error, :no_tokens}
-  defp fallback_error(_oauth_status, :all_rate_limited), do: {:error, :all_rate_limited}
-
-  defp do_pick_oauth(provider, user_id, model, state) do
-    do_pick_by_kind(provider, "oauth", user_id, model, state)
-  end
-
-  defp do_pick_by_kind(provider, kind, user_id, model, _state) do
-    strategy = LLMProxy.Config.token_selection_strategy()
-    tokens = get_enabled_tokens(provider, kind, strategy)
-
-    case tokens do
-      [] -> :none
-      tokens -> pick_available(tokens, user_id, model, strategy)
-    end
-  end
-
-  defp pick_available(tokens, user_id, model, strategy) do
+  def handle_call({:pick, provider, kinds, user_id, strategy, model_key}, _from, state) do
     now = DateTime.utc_now()
-    blocked = tokens |> blocked_token_ids(model, now) |> MapSet.new()
 
-    tokens
-    |> ordered_candidates(strategy, user_id)
-    |> Enum.find(fn token ->
-      not MapSet.member?(blocked, token.id) and
-        LLMProxy.ProviderUsage.token_available?(token.id, now)
-    end)
-    |> case do
-      nil -> :all_rate_limited
-      token -> TokenCodec.for_provider(token)
+    pools =
+      if Cache.readable?(),
+        do: Cache.pool(provider, strategy, now),
+        else: database_pool(provider, kinds, strategy, model_key, now)
+
+    {:reply, select_token(pools, kinds, user_id, strategy, model_key, now), state}
+  end
+
+  def handle_call({:authenticate, hash}, _from, state) do
+    result =
+      if Cache.readable?(),
+        do: Auth.load(hash),
+        else: Repo.get_by(ApiKey, hash: hash, enabled: true)
+
+    {:reply, result, state}
+  end
+
+  def handle_call({:write, scope, fun}, _from, state) do
+    {:reply, Cache.commit(scope, fun), state}
+  end
+
+  defp pick(provider, kinds, user_id, model_key) do
+    strategy = LLMProxy.Config.token_selection_strategy()
+
+    now = DateTime.utc_now()
+
+    # Without a valid lease, read in the caller's database context.
+    pools =
+      case Cache.lookup(provider, strategy) do
+        :disabled -> database_pool(provider, kinds, strategy, model_key, now)
+        cached -> cached
+      end
+
+    result =
+      if pools, do: select_token(pools, kinds, user_id, strategy, model_key, now), else: :miss
+
+    if result == :miss do
+      GenServer.call(__MODULE__, {:pick, provider, kinds, user_id, strategy, model_key})
+    else
+      result
     end
   end
+
+  defp select_token(pools, kinds, user_id, strategy, model_key, now) do
+    Enum.reduce_while(kinds, {:error, :no_tokens}, fn kind, status ->
+      case pick_available(Map.get(pools, kind), user_id, strategy, model_key, now) do
+        :miss -> {:halt, :miss}
+        :empty -> {:cont, status}
+        nil -> {:cont, {:error, :all_rate_limited}}
+        {token, _} -> {:halt, TokenCodec.for_provider(token)}
+      end
+    end)
+  end
+
+  defp database_pool(provider, kinds, strategy, model_key, now) do
+    cooldowns = active_cooldowns(model_key, now)
+
+    from(t in ProviderToken,
+      as: :token,
+      where: t.provider == ^provider and t.kind in ^kinds and t.enabled == true,
+      select: {t, exists(subquery(cooldowns))}
+    )
+    |> order_tokens(strategy)
+    |> Repo.all()
+    |> Enum.group_by(fn {token, _blocked} -> token.kind end)
+  end
+
+  defp order_tokens(query, :affinity), do: order_by(query, [t], asc: t.id)
+  defp order_tokens(query, :fill_first), do: order_by(query, [t], desc: t.priority, asc: t.id)
+
+  defp pick_available(nil, _user_id, _strategy, _key, _now), do: :empty
+
+  defp pick_available(candidates, user_id, strategy, model_key, now) do
+    available? = fn {token, blocked} ->
+      not Cache.blocked?(blocked, model_key, now) and
+        LLMProxy.ProviderUsage.token_available?(token.id, now)
+    end
+
+    case candidates do
+      {_, size} ->
+        start = if strategy == :affinity, do: pick_index(user_id, size), else: 0
+        Cache.find(candidates, start, available?)
+
+      list ->
+        list |> ordered_candidates(strategy, user_id) |> Enum.find(available?)
+    end
+  end
+
+  defp ordered_candidates([_] = tokens, _strategy, _user_id), do: tokens
 
   defp ordered_candidates(tokens, :fill_first, _user_id), do: tokens
 
@@ -141,36 +181,31 @@ defmodule LLMProxy.TokenPool.Server do
     pool_size = length(tokens)
     start_idx = pick_index(user_id, pool_size)
 
-    tokens
-    |> Stream.cycle()
-    |> Stream.drop(start_idx)
-    |> Stream.take(pool_size)
+    {prefix, suffix} = Enum.split(tokens, start_idx)
+    suffix ++ prefix
   end
 
-  defp blocked_token_ids(tokens, model, now) do
-    ids = Enum.map(tokens, & &1.id)
+  defp active_cooldowns(model_key, now) do
     account_scope = Cooldown.account_scope()
 
     scope_filter =
-      case model do
+      case model_key do
         nil ->
           dynamic([c], c.scope == ^account_scope)
 
-        model ->
+        key ->
           model_scope = Cooldown.model_scope()
-          model_key = Cooldown.model_key!(model)
 
           dynamic(
             [c],
-            c.scope == ^account_scope or (c.scope == ^model_scope and c.model_key == ^model_key)
+            c.scope == ^account_scope or (c.scope == ^model_scope and c.model_key == ^key)
           )
       end
 
     ProviderTokenCooldown
-    |> where([c], c.token_id in ^ids and c.available_at > ^now)
+    |> where([c], c.token_id == parent_as(:token).id and c.available_at > ^now)
     |> where(^scope_filter)
-    |> select([c], c.token_id)
-    |> Repo.all()
+    |> select([c], 1)
   end
 
   defp persist_account_cooldown(token_id, cooldown_ms) do
@@ -189,6 +224,14 @@ defmodule LLMProxy.TokenPool.Server do
   defp persist_cooldown(token_id, scope, model_key, cooldown_ms)
        when is_integer(token_id) and token_id > 0 do
     cooldown_ms = Cooldown.duration!(cooldown_ms)
+    Cache.write(fn -> write_cooldown(token_id, scope, model_key, cooldown_ms) end)
+  end
+
+  defp persist_cooldown(token_id, _scope, _model_key, _cooldown_ms) do
+    raise ArgumentError, "provider token ID must be a positive integer, got: #{inspect(token_id)}"
+  end
+
+  defp write_cooldown(token_id, scope, model_key, cooldown_ms) do
     now = DateTime.utc_now()
     available_at = DateTime.add(now, cooldown_ms, :millisecond)
 
@@ -223,16 +266,8 @@ defmodule LLMProxy.TokenPool.Server do
     end
   end
 
-  defp persist_cooldown(token_id, _scope, _model_key, _cooldown_ms) do
-    raise ArgumentError, "provider token ID must be a positive integer, got: #{inspect(token_id)}"
-  end
-
-  defp validate_optional_model!(nil), do: :ok
-
-  defp validate_optional_model!(model) do
-    _model_key = Cooldown.model_key!(model)
-    :ok
-  end
+  defp optional_model_key(nil), do: nil
+  defp optional_model_key(model), do: Cooldown.model_key!(model)
 
   defp pick_index(_user_id, pool_size) when pool_size <= 1, do: 0
 
@@ -249,22 +284,5 @@ defmodule LLMProxy.TokenPool.Server do
       |> Kernel.*(0x01000193)
       |> band(0xFFFFFFFF)
     end)
-  end
-
-  defp get_enabled_tokens(provider, kind, :affinity),
-    do: query_enabled_tokens(provider, kind) |> order_by([t], asc: t.id) |> Repo.all()
-
-  defp get_enabled_tokens(provider, kind, :fill_first),
-    do:
-      query_enabled_tokens(provider, kind)
-      |> order_by([t], desc: t.priority, asc: t.id)
-      |> Repo.all()
-
-  defp query_enabled_tokens(provider, kind) do
-    where(
-      ProviderToken,
-      [t],
-      t.provider == ^provider and t.kind == ^kind and t.enabled == true
-    )
   end
 end

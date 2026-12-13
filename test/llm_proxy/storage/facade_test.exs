@@ -61,6 +61,7 @@ defmodule LLMProxy.Storage.FacadeTest do
     assert {:ok, %{name: "user", opts: %{trace_requests: true}}, "raw"} =
              LLMProxy.Storage.create_key("user", %{trace_requests: true})
 
+    assert LLMProxy.Storage.authenticate("adapter-key") == %{raw_key: "adapter-key"}
     assert LLMProxy.Storage.find_trace_by_request_id("req-1") == %{request_id: "req-1"}
 
     assert LLMProxy.Storage.update_message_usage(1, %{input_tokens: 10}) ==

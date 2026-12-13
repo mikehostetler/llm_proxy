@@ -147,6 +147,7 @@ defmodule LLMProxy.MixProject do
       {:plug_cowboy, "~> 2.7"},
       {:ecto_sql, "~> 3.13"},
       {:ecto_sqlite3, "~> 0.17", optional: true},
+      {:postgrex, "~> 0.22", only: :test},
       {:quackdb, "~> 0.5.20"},
       {:req_llm, "~> 1.32"},
       {:req, "~> 0.7"},

@@ -3,7 +3,18 @@ defmodule LLMProxy.Storage do
   Public persistence facade for keys, usage, quotas, tokens, traces, and feedback.
   """
 
+  alias LLMProxy.Storage.Ecto, as: EctoStorage
+
   def create_key(name, opts \\ %{}), do: adapter().create_key(name, opts)
+
+  @doc "Returns the enabled key policy for a request. Use find_key/1 for current counters."
+  def authenticate(raw_key) do
+    case adapter() do
+      EctoStorage -> EctoStorage.authenticate(raw_key)
+      other -> other.find_key(raw_key)
+    end
+  end
+
   def find_key(raw_key), do: adapter().find_key(raw_key)
   def list_keys(opts \\ %{}), do: adapter().list_keys(opts)
   def delete_key(id), do: adapter().delete_key(id)
@@ -13,6 +24,28 @@ defmodule LLMProxy.Storage do
   def update_key_models(id, allowed_models), do: adapter().update_key_models(id, allowed_models)
   def set_content_capture(id, enabled), do: adapter().set_content_capture(id, enabled)
   def check_model_access(key, model), do: adapter().check_model_access(key, model)
+
+  @doc "Records the per-request charge and increments the same key's totals."
+  def account_usage(%{id: id} = key, %{key_id: id} = attrs) do
+    totals = %{
+      input: attrs.input_tokens,
+      output: attrs.output_tokens,
+      cache_read: attrs.cache_read_tokens,
+      cache_write: attrs.cache_write_tokens,
+      cost_usd: attrs.cost_usd
+    }
+
+    case adapter() do
+      EctoStorage ->
+        EctoStorage.account_usage(key, totals, attrs)
+
+      other ->
+        case other.update_key_usage(key, totals) do
+          {:error, _} = error -> error
+          _ -> other.record_usage(attrs)
+        end
+    end
+  end
 
   def record_usage(attrs), do: adapter().record_usage(attrs)
   def get_usage_in_window(key_id, window_ms), do: adapter().get_usage_in_window(key_id, window_ms)
