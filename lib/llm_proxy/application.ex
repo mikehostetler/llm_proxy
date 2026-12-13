@@ -15,6 +15,7 @@ defmodule LLMProxy.Application do
   def start(_type, _args) do
     validate_provider_token_codec!()
     setup_opentelemetry()
+    LLMProxy.HTTP.init_client()
 
     Registry.init()
     LLMProxy.Catalog.init()

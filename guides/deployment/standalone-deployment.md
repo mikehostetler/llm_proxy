@@ -149,6 +149,12 @@ Cancel a drain if replacement is aborted:
 bin/llm_proxy eval 'LLMProxy.ReleaseTasks.drain_cancel()'
 ```
 
+The drain server checks active requests, streams and agents in a local ETS
+table. A caller registers before it checks the drain flag. The caller
+removes its entry on exit. Status checks discard entries for dead owners.
+A sweep also removes them every 30 seconds. Only callers waiting for an
+empty service poll for completion, at intervals of up to 10 milliseconds.
+
 After active work reaches zero, stop the old release and start the new one. Your service supervisor should enforce a bounded shutdown timeout longer than the application's drain window.
 
 ## Rollback

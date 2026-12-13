@@ -56,7 +56,9 @@ if Code.ensure_loaded?(Incant) do
       {:ok, key, _raw_key} = Storage.create_key("range-user")
       now = DateTime.utc_now() |> DateTime.truncate(:second)
 
-      for timestamp <- [DateTime.add(now, -2, :hour), DateTime.add(now, -20, :minute)] do
+      earlier = DateTime.add(now, -2, :hour)
+
+      for timestamp <- [earlier, DateTime.add(now, -20, :minute)] do
         assert {:ok, _usage} =
                  Storage.record_usage(%{
                    key_id: key.id,
@@ -72,10 +74,11 @@ if Code.ensure_loaded?(Incant) do
       assert Operations.total_requests(%{"range" => "1h"}, %{}) == 1
       assert Operations.total_requests(%{"range" => "24h"}, %{}) == 2
 
-      today = Date.to_iso8601(Date.utc_today())
+      start_date = Date.to_iso8601(DateTime.to_date(earlier))
+      today = Date.to_iso8601(DateTime.to_date(now))
 
       assert Operations.total_requests(
-               %{"range" => %{"from" => today, "to" => today}},
+               %{"range" => %{"from" => start_date, "to" => today}},
                %{}
              ) == 2
     end

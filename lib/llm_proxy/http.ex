@@ -17,12 +17,43 @@ defmodule LLMProxy.HTTP do
     |> send_resp(status, Jason.encode!(body))
   end
 
+  # Share only the empty client. Keep credentials and trace context per request.
+  @doc false
+  def init_client do
+    client = if Req.default_options() == [], do: Req.new() |> OpentelemetryReq.attach()
+    :persistent_term.put({__MODULE__, :client}, client)
+  end
+
   def new(opts) do
+    uri = opts[:url] && URI.parse(opts[:url])
+
     opts
-    |> Proxy.put_req_options(opts[:url])
+    |> Keyword.replace(:url, uri)
+    |> Proxy.put_req_options(uri)
     |> maybe_put_test_plug()
-    |> Req.new()
-    |> OpentelemetryReq.attach()
+    |> build()
+  end
+
+  defp build(opts) do
+    with [] <- Req.default_options(),
+         false <- Keyword.has_key?(opts, :plugins),
+         %Req.Request{} = client <- :persistent_term.get({__MODULE__, :client}, nil) do
+      Req.merge(client, opts)
+    else
+      _ -> opts |> Req.new() |> OpentelemetryReq.attach()
+    end
+  end
+
+  # Keep the configured adapter, headers and steps. Only the JSON body varies.
+  @doc false
+  @spec post_json(Req.Request.t(), term()) :: {:ok, Req.Response.t()} | {:error, Exception.t()}
+  def post_json(%Req.Request{} = req, body) do
+    req = Req.Request.put_option(%{req | method: :post}, :json, body)
+
+    case Req.Request.run_request(req) do
+      {_, %Req.Response{} = response} -> {:ok, response}
+      {_, exception} -> {:error, exception}
+    end
   end
 
   @doc """
@@ -70,7 +101,7 @@ defmodule LLMProxy.HTTP do
   defp relay(req, body, caller, ref) do
     caller_monitor = Process.monitor(caller)
 
-    case Req.post(req, json: body, into: :self) do
+    case post_json(%{req | into: :self}, body) do
       {:ok, %{status: 200} = response} ->
         send(caller, {ref, :response, %{response | body: relayed_body(self(), ref)}})
 

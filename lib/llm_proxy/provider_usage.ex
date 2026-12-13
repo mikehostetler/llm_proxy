@@ -52,9 +52,7 @@ defmodule LLMProxy.ProviderUsage do
 
   @spec token_available?(integer(), DateTime.t()) :: boolean()
   def token_available?(token_id, at \\ DateTime.utc_now()) when is_integer(token_id) do
-    snapshots()
-    |> Enum.find(&(&1.token_id == token_id))
-    |> available_snapshot?(at)
+    available_snapshot?(Server.cached_snapshot(token_id), at)
   end
 
   @spec refresh_all() :: {:ok, :started | :already_refreshing} | {:error, :unavailable}

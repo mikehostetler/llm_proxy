@@ -2,6 +2,9 @@ defmodule LLMProxy.ProviderUsage.Server do
   @moduledoc """
   Supervised cache and bounded refresh scheduler for provider usage.
 
+  The default server publishes redacted snapshots in a protected ETS table.
+  Token selection reads one row without waiting for a server reply.
+
   One task refreshes accounts sequentially. A second manual or automatic
   request cannot start another task while that refresh is active.
   """
@@ -13,6 +16,7 @@ defmodule LLMProxy.ProviderUsage.Server do
   defmodule State do
     @moduledoc false
     defstruct [
+      :table,
       :task,
       :scope,
       :timer,
@@ -23,6 +27,23 @@ defmodule LLMProxy.ProviderUsage.Server do
       refresh_interval_ms: 300_000,
       stale_after_ms: 600_000
     ]
+
+    def put_snapshots(state, snapshots) do
+      if state.table do
+        rows =
+          for {id, snapshot} <- snapshots,
+              state.snapshots[id] !== snapshot,
+              do: {id, snapshot, state.stale_after_ms}
+
+        :ets.insert(state.table, rows)
+
+        for id <- Map.keys(state.snapshots), not Map.has_key?(snapshots, id) do
+          :ets.delete(state.table, id)
+        end
+      end
+
+      %{state | snapshots: snapshots}
+    end
   end
 
   @type scope :: :all | {:account, integer()}
@@ -43,6 +64,26 @@ defmodule LLMProxy.ProviderUsage.Server do
     GenServer.call(server, {:snapshots, at})
   end
 
+  @doc false
+  def snapshot(token_id, server \\ __MODULE__) do
+    GenServer.call(server, {:snapshot, token_id, DateTime.utc_now()})
+  end
+
+  @doc false
+  def cached_snapshot(token_id) do
+    case lookup(token_id) do
+      [{_, snapshot, max_age}] -> stale_snapshot(snapshot, DateTime.utc_now(), max_age)
+      [] -> nil
+    end
+  end
+
+  defp lookup(token_id) do
+    :ets.lookup(__MODULE__, token_id)
+  rescue
+    # The table disappears with its owner. Missing usage data permits selection.
+    ArgumentError -> []
+  end
+
   @spec refresh_all(GenServer.server()) :: {:ok, :started | :already_refreshing}
   def refresh_all(server \\ __MODULE__), do: GenServer.call(server, {:refresh, :all})
 
@@ -58,7 +99,13 @@ defmodule LLMProxy.ProviderUsage.Server do
     auto_refresh =
       Keyword.get(opts, :auto_refresh, LLMProxy.Config.provider_usage_auto_refresh?())
 
+    table =
+      if Keyword.get(opts, :name, __MODULE__) == __MODULE__ do
+        :ets.new(__MODULE__, [:named_table, :protected, :set, read_concurrency: true])
+      end
+
     state = %State{
+      table: table,
       auto_refresh: auto_refresh,
       refresh_interval_ms:
         Keyword.get(
@@ -76,6 +123,11 @@ defmodule LLMProxy.ProviderUsage.Server do
   end
 
   @impl true
+  def handle_call({:snapshot, token_id, at}, _from, state) do
+    snapshot = Map.get(state.snapshots, token_id)
+    {:reply, stale_snapshot(snapshot, at, state.stale_after_ms), state}
+  end
+
   def handle_call({:snapshots, at}, _from, state) do
     snapshots =
       state.snapshots
@@ -141,18 +193,13 @@ defmodule LLMProxy.ProviderUsage.Server do
 
     Process.link(task.pid)
 
-    %{
-      state
-      | task: task,
-        scope: scope,
-        timer: nil,
-        snapshots: mark_refreshing(state.snapshots, scope)
-    }
+    state = %{state | task: task, scope: scope, timer: nil}
+    State.put_snapshots(state, mark_refreshing(state.snapshots, scope))
   end
 
   defp apply_refresh(state, snapshots) do
     if valid_refresh_result?(snapshots, state.scope) do
-      %{state | snapshots: refreshed_snapshots(state, snapshots)}
+      State.put_snapshots(state, refreshed_snapshots(state, snapshots))
     else
       fail_refresh(state)
     end
@@ -278,7 +325,7 @@ defmodule LLMProxy.ProviderUsage.Server do
         end
       end)
 
-    %{state | snapshots: snapshots}
+    State.put_snapshots(state, snapshots)
   end
 
   defp finish_refresh(state) do

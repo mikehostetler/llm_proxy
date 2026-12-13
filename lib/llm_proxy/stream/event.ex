@@ -21,7 +21,12 @@ defmodule LLMProxy.Stream.Event do
         }
 
   @spec new(map() | String.t(), keyword()) :: t()
-  def new(data, opts \\ []) do
+  def new(data, opts \\ [])
+
+  def new(data, kind: kind) when kind in @kinds and (is_map(data) or is_binary(data)),
+    do: %__MODULE__{data: data, kind: kind}
+
+  def new(data, opts) do
     if valid_data?(data) and valid_options?(opts) do
       usage = Keyword.get(opts, :usage)
       event = Keyword.get(opts, :event)

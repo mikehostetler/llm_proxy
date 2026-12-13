@@ -1,6 +1,7 @@
 defmodule LLMProxy.Providers.CircuitBreaker do
   @moduledoc """
-  GenServer-backed deployment circuit breaker for routing skips, half-open probes, and cooldowns.
+  Only deployments with failures need a row. The server serializes state
+  changes and probes. Healthy requests check ETS directly.
   """
 
   use GenServer
@@ -23,14 +24,24 @@ defmodule LLMProxy.Providers.CircuitBreaker do
     do: GenServer.start_link(__MODULE__, %{}, Keyword.put_new(opts, :name, __MODULE__))
 
   @spec available?(Attempt.t()) :: boolean()
-  def available?(%Attempt{} = attempt), do: GenServer.call(__MODULE__, {:available?, attempt})
+  def available?(%Attempt{} = attempt) do
+    not :ets.member(__MODULE__, Attempt.key(attempt)) or
+      GenServer.call(__MODULE__, {:available?, attempt})
+  end
 
   @spec success(Attempt.t()) :: :ok
-  def success(%Attempt{} = attempt), do: GenServer.cast(__MODULE__, {:success, attempt})
+  def success(%Attempt{} = attempt) do
+    if :ets.member(__MODULE__, Attempt.key(attempt)) do
+      GenServer.call(__MODULE__, {:success, attempt})
+    else
+      :ok
+    end
+  end
 
   @spec failure(Attempt.t(), non_neg_integer() | nil) :: :ok
   def failure(%Attempt{} = attempt, cooldown_ms \\ nil) do
-    GenServer.cast(__MODULE__, {:failure, attempt, cooldown_ms})
+    # Publish a failure before the caller can try this deployment again.
+    GenServer.call(__MODULE__, {:failure, attempt, cooldown_ms})
   end
 
   @spec status(Attempt.t()) :: t()
@@ -41,19 +52,24 @@ defmodule LLMProxy.Providers.CircuitBreaker do
   def reset, do: GenServer.call(__MODULE__, :reset)
 
   @impl GenServer
-  def init(state), do: {:ok, state}
+  def init(_) do
+    opts = [:set, :protected, read_concurrency: true]
+    opts = if self() == Process.whereis(__MODULE__), do: [:named_table | opts], else: opts
+    {:ok, :ets.new(__MODULE__, opts)}
+  end
 
   @impl GenServer
   def handle_call({:available?, attempt}, _from, breakers) do
     key = Attempt.key(attempt)
-    breaker = Map.get(breakers, key, %__MODULE__{})
+    breaker = lookup(breakers, key)
 
     case breaker.state do
       :open ->
         if cooldown_elapsed?(breaker, attempt) do
           breaker = %{breaker | state: :half_open}
           Telemetry.emit([:circuit, :half_open], attempt)
-          {:reply, true, Map.put(breakers, key, breaker)}
+          :ets.insert(breakers, {key, breaker})
+          {:reply, true, breakers}
         else
           Telemetry.emit([:circuit, :skip], attempt)
           {:reply, false, breakers}
@@ -65,26 +81,29 @@ defmodule LLMProxy.Providers.CircuitBreaker do
   end
 
   def handle_call({:status, key}, _from, breakers) do
-    {:reply, Map.get(breakers, key, %__MODULE__{}), breakers}
+    {:reply, lookup(breakers, key), breakers}
   end
 
-  def handle_call(:reset, _from, _breakers), do: {:reply, :ok, %{}}
+  def handle_call(:reset, _from, breakers) do
+    :ets.delete_all_objects(breakers)
+    {:reply, :ok, breakers}
+  end
 
-  @impl GenServer
-  def handle_cast({:success, attempt}, breakers) do
+  def handle_call({:success, attempt}, _from, breakers) do
     key = Attempt.key(attempt)
-    breaker = Map.get(breakers, key, %__MODULE__{})
+    breaker = lookup(breakers, key)
 
     if breaker.state != :closed do
       Telemetry.emit([:circuit, :closed], attempt)
     end
 
-    {:noreply, Map.put(breakers, key, %__MODULE__{})}
+    :ets.delete(breakers, key)
+    {:reply, :ok, breakers}
   end
 
-  def handle_cast({:failure, attempt, cooldown_ms}, breakers) do
+  def handle_call({:failure, attempt, cooldown_ms}, _from, breakers) do
     key = Attempt.key(attempt)
-    breaker = Map.get(breakers, key, %__MODULE__{})
+    breaker = lookup(breakers, key)
     failures = breaker.failures + 1
 
     breaker =
@@ -101,7 +120,15 @@ defmodule LLMProxy.Providers.CircuitBreaker do
         %{breaker | failures: failures}
       end
 
-    {:noreply, Map.put(breakers, key, breaker)}
+    :ets.insert(breakers, {key, breaker})
+    {:reply, :ok, breakers}
+  end
+
+  defp lookup(breakers, key) do
+    case :ets.lookup(breakers, key) do
+      [] -> %__MODULE__{}
+      [{_, breaker}] -> breaker
+    end
   end
 
   defp cooldown_elapsed?(

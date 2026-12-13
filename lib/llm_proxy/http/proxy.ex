@@ -31,11 +31,11 @@ defmodule LLMProxy.HTTP.Proxy do
   def conn_opts(nil), do: []
 
   def conn_opts(url) do
-    uri = URI.parse(to_string(url))
+    uri = URI.parse(url)
 
     with host when is_binary(host) and host != "" <- uri.host,
-         false <- excluded?(host, no_proxy()),
-         proxy when is_binary(proxy) <- proxy_url(uri.scheme) do
+         proxy when is_binary(proxy) <- proxy_url(uri.scheme),
+         false <- excluded?(host, no_proxy()) do
       proxy_conn_opts(proxy)
     else
       _direct -> []

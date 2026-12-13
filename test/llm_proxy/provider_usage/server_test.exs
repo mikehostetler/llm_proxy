@@ -3,6 +3,62 @@ defmodule LLMProxy.ProviderUsage.ServerTest do
 
   alias LLMProxy.ProviderUsage.{Server, Snapshot, Window}
 
+  test "default availability reads do not need a server reply and follow refresh changes" do
+    original = :sys.get_state(Server)
+    parent = self()
+
+    on_exit(fn ->
+      :sys.replace_state(Server, fn state ->
+        Server.State.put_snapshots(
+          %{state | refresh_fun: original.refresh_fun},
+          original.snapshots
+        )
+      end)
+    end)
+
+    refresh = fn scope ->
+      send(parent, {:refresh, self(), scope})
+
+      receive do
+        {:result, rows} -> rows
+      end
+    end
+
+    :sys.replace_state(Server, &%{&1 | refresh_fun: refresh})
+    now = DateTime.utc_now()
+    blocked = %{snapshot(now, :fresh, nil, []) | availability: :unavailable}
+
+    old = %{
+      blocked
+      | token_id: 2,
+        refreshed_at: DateTime.add(now, -original.stale_after_ms - 1000, :millisecond)
+    }
+
+    assert {:ok, :started} = Server.refresh_all()
+    assert_receive {:refresh, task, :all}
+    send(task, {:result, [blocked, old]})
+    assert eventually(fn -> Server.cached_snapshot(1) == blocked end)
+    assert Server.cached_snapshot(2).state == :stale
+    assert LLMProxy.ProviderUsage.token_available?(2)
+
+    :sys.suspend(Server)
+
+    try do
+      refute LLMProxy.ProviderUsage.token_available?(1)
+      assert_raise ArgumentError, fn -> :ets.delete(Server, 1) end
+    after
+      :sys.resume(Server)
+    end
+
+    assert {:ok, :started} = Server.refresh_account(1)
+    assert_receive {:refresh, next, {:account, 1}}
+    assert Server.cached_snapshot(1).state == :refreshing
+    send(next, {:result, []})
+    assert eventually(fn -> is_nil(Server.cached_snapshot(1)) end)
+    assert LLMProxy.ProviderUsage.token_available?(1)
+    assert Server.cached_snapshot(2).state == :stale
+  end
+
   test "serializes refreshes, preserves stale data on errors, and detects age" do
     parent = self()
     task_supervisor = unique_name(:tasks)
@@ -37,6 +93,9 @@ defmodule LLMProxy.ProviderUsage.ServerTest do
     send(first_task, {:finish_refresh, [fresh]})
 
     assert eventually(fn -> Server.snapshots_at(server, refreshed_at) == [fresh] end)
+
+    assert Server.snapshot(2, server) == nil
+    assert Server.snapshot(1, server) == hd(Server.snapshots(server))
 
     assert [%{state: :stale, error: "Provider usage data is stale"}] =
              Server.snapshots_at(server, DateTime.add(refreshed_at, 61, :second))

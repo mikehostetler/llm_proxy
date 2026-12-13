@@ -122,8 +122,11 @@ defmodule LLMProxy.Providers.Registry do
 
   def public_model?(model_id) when is_binary(model_id) do
     case LLMProxy.Config.public_models() do
-      nil -> true
-      allowed -> Enum.any?(public_models(allowed), &(&1.id == model_id))
+      nil ->
+        true
+
+      allowed ->
+        model_id in allowed and match?(%{hidden: false}, LLMProxy.Catalog.get_model(model_id))
     end
   end
 

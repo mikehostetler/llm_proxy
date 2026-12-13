@@ -84,7 +84,7 @@ defmodule LLMProxy.Provider.TokenCodec do
     with {:ok, token} <- decode(stored.token, :token),
          {:ok, refresh_token} <- decode(stored.refresh_token, :refresh_token) do
       {:ok,
-       struct!(Credential, %{
+       %Credential{
          id: stored.id,
          provider: stored.provider,
          kind: stored.kind,
@@ -96,7 +96,7 @@ defmodule LLMProxy.Provider.TokenCodec do
          account_id: stored.account_id,
          enabled: stored.enabled,
          added_at: stored.added_at
-       })}
+       }}
     else
       {:error, reason} -> {:error, {:provider_token_codec, reason}}
     end

@@ -33,7 +33,7 @@ defmodule LLMProxy.Plugs.JSONBodyParser do
   defp parse_body(conn, limit) do
     parser_opts =
       Plug.Parsers.init(
-        parsers: [:json],
+        parsers: [Plug.Parsers.JSON],
         pass: ["*/*"],
         json_decoder: Jason,
         length: limit

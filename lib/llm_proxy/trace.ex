@@ -30,12 +30,14 @@ defmodule LLMProxy.Trace do
     request_id =
       conn.assigns[:request_id] || response_request_id(conn) || request_id(conn) || new_id()
 
+    # Plug.RequestId normally sets this header before route dispatch.
     conn =
-      conn
-      |> Conn.put_resp_header(@request_header, request_id)
-      |> Conn.put_resp_header(@proxy_header, request_id)
+      case List.keyfind(conn.resp_headers, @request_header, 0) do
+        {_, ^request_id} -> conn
+        _ -> Conn.put_resp_header(conn, @request_header, request_id)
+      end
 
-    {conn, request_id}
+    {Conn.put_resp_header(conn, @proxy_header, request_id), request_id}
   end
 
   defp request_id(conn) do

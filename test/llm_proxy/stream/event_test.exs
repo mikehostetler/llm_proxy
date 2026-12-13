@@ -68,6 +68,12 @@ defmodule LLMProxy.Stream.EventTest do
     refute Event.output_delta?(start)
   end
 
+  test "a single kind option preserves the defaults for maps and strings" do
+    for data <- [%{"delta" => "hello"}, "hello"] do
+      assert Event.new(data, kind: :content) == %Event{data: data, kind: :content}
+    end
+  end
+
   test "rejects malformed event contracts" do
     assert_raise ArgumentError, fn -> Event.new(%{}, kind: :unknown) end
     assert_raise ArgumentError, fn -> Event.new(%{}, unknown: true) end

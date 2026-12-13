@@ -4,11 +4,12 @@ defmodule LLMProxy.Providers.HTTPResult do
   Cooldowns are recorded at the provider execution boundary, not during conversion.
   """
 
+  alias LLMProxy.HTTP
   alias LLMProxy.Providers.{RateLimit, Result}
   alias LLMProxy.Providers.ReqLLM.ErrorProjection
 
   def post(req, body, token, model \\ nil) do
-    case Req.post(req, json: body) do
+    case HTTP.post_json(req, body) do
       {:ok, %{status: 200, body: response}} -> {:ok, Result.response(response, token)}
       {:ok, response} -> handle_response(token, response, model)
       {:error, exception} -> handle_exception(exception)

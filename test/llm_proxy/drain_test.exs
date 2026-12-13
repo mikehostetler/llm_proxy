@@ -7,6 +7,83 @@ defmodule LLMProxy.DrainTest do
     :ok
   end
 
+  test "the early drain check follows start and cancel without a server call" do
+    refute LLMProxy.Drain.draining?()
+    LLMProxy.Drain.start()
+    :sys.suspend(LLMProxy.Drain.Server)
+
+    try do
+      assert LLMProxy.Drain.draining?()
+    after
+      :sys.resume(LLMProxy.Drain.Server)
+    end
+
+    LLMProxy.Drain.cancel()
+    refute LLMProxy.Drain.draining?()
+  end
+
+  test "admission and release do not need a server reply" do
+    :sys.suspend(LLMProxy.Drain.Server)
+
+    try do
+      assert {:ok, ref} = LLMProxy.Drain.enter(:stream)
+      assert :ok = LLMProxy.Drain.leave(ref)
+      assert :ok = LLMProxy.Drain.leave(ref)
+
+      assert_raise RuntimeError, fn ->
+        LLMProxy.Drain.track(:request, %{}, fn -> raise "request failed" end)
+      end
+    after
+      :sys.resume(LLMProxy.Drain.Server)
+    end
+
+    assert :ok = LLMProxy.Drain.await_empty(0)
+  end
+
+  test "a concurrent drain accounts for every admitted owner" do
+    parent = self()
+
+    tasks =
+      for _ <- 1..48 do
+        Task.async(fn ->
+          receive do
+            :enter -> :ok
+          end
+
+          result = LLMProxy.Drain.enter(:request)
+          send(parent, {:admission, result})
+
+          case result do
+            {:ok, ref} ->
+              receive do
+                :leave -> LLMProxy.Drain.leave(ref)
+              end
+
+            {:error, :draining} ->
+              :ok
+          end
+        end)
+      end
+
+    {early, late} = Enum.split(tasks, 24)
+    for task <- early, do: send(task.pid, :enter)
+    LLMProxy.Drain.start()
+    for task <- late, do: send(task.pid, :enter)
+
+    results =
+      for _ <- tasks do
+        assert_receive {:admission, result}, 1000
+        result
+      end
+
+    count = Enum.count(results, &match?({:ok, _}, &1))
+    assert count <= 24
+    assert LLMProxy.Drain.status().active.total == count
+    for task <- tasks, do: send(task.pid, :leave)
+    Task.await_many(tasks)
+    assert :ok = LLMProxy.Drain.await_empty(:infinity)
+  end
+
   test "tracks active request work and reports status" do
     assert %{draining: false, ready: true, active: %{total: 0}} = LLMProxy.Drain.status()
 

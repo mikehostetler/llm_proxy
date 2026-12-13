@@ -4,15 +4,11 @@ defmodule LLMProxy.Drain.Server do
   use GenServer
 
   @type work_kind :: :request | :stream | :agent
-
-  defstruct draining: false,
-            active: %{},
-            monitors: %{},
-            waiters: %{}
+  @sweep_ms 30_000
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
-    GenServer.start_link(__MODULE__, %__MODULE__{}, Keyword.put_new(opts, :name, __MODULE__))
+    GenServer.start_link(__MODULE__, [], Keyword.put_new(opts, :name, __MODULE__))
   end
 
   @spec start(keyword()) :: map()
@@ -21,151 +17,121 @@ defmodule LLMProxy.Drain.Server do
   @spec cancel() :: map()
   def cancel, do: GenServer.call(__MODULE__, :cancel)
 
+  @spec draining?() :: boolean()
+  def draining? do
+    is_nil(Process.whereis(__MODULE__)) or :persistent_term.get({__MODULE__, :draining}, true)
+  end
+
   @spec status() :: map()
   def status, do: GenServer.call(__MODULE__, :status)
 
   @spec enter(work_kind(), map()) :: {:ok, reference()} | {:error, :draining}
-  def enter(kind, meta \\ %{}), do: GenServer.call(__MODULE__, {:enter, kind, meta})
+  def enter(kind, _meta \\ %{}) do
+    ref = make_ref()
+    # Register first. Either the drain sees this lease, or we see its closed
+    # gate and remove the lease before the caller can start work.
+    :ets.insert(__MODULE__, {ref, self(), normalize_kind(kind)})
+
+    if draining?() do
+      leave(ref)
+      {:error, :draining}
+    else
+      {:ok, ref}
+    end
+  end
 
   @spec leave(reference()) :: :ok
-  def leave(ref), do: GenServer.call(__MODULE__, {:leave, ref})
+  def leave(ref) do
+    :ets.delete(__MODULE__, ref)
+    :ok
+  end
 
   @spec await_empty(timeout()) :: :ok | {:error, :timeout}
   def await_empty(timeout \\ 30_000)
-  def await_empty(:infinity), do: GenServer.call(__MODULE__, {:await_empty, :infinity}, :infinity)
+  def await_empty(:infinity), do: wait(:infinity)
 
   def await_empty(timeout) when is_integer(timeout) and timeout >= 0 do
-    GenServer.call(__MODULE__, {:await_empty, timeout}, timeout + 1_000)
+    wait(System.monotonic_time(:millisecond) + timeout)
+  end
+
+  # Only shutdown callers wait. The request path never needs to notify them.
+  defp wait(deadline) do
+    if status().serving do
+      remaining =
+        if deadline == :infinity, do: 10, else: deadline - System.monotonic_time(:millisecond)
+
+      if remaining > 0 do
+        Process.sleep(min(10, remaining))
+        wait(deadline)
+      else
+        {:error, :timeout}
+      end
+    else
+      :ok
+    end
   end
 
   @impl true
-  def init(%__MODULE__{} = state), do: {:ok, state}
+  def init(_) do
+    opts = [:set, :public, write_concurrency: true]
+    opts = if self() == Process.whereis(__MODULE__), do: [:named_table | opts], else: opts
+    table = :ets.new(__MODULE__, opts)
+    Process.send_after(self(), :sweep, @sweep_ms)
+    {:ok, set_draining(%{table: table}, false)}
+  end
+
+  defp set_draining(state, value) do
+    if state.table == __MODULE__, do: :persistent_term.put({__MODULE__, :draining}, value)
+    Map.put(state, :draining, value)
+  end
 
   @impl true
   def handle_call({:start, _opts}, _from, state) do
-    state = %{state | draining: true}
-    {:reply, status(state), maybe_reply_waiters(state)}
+    state = set_draining(state, true)
+    {:reply, status(state), state}
   end
 
   def handle_call(:cancel, _from, state) do
-    state = %{state | draining: false}
+    state = set_draining(state, false)
     {:reply, status(state), state}
   end
 
   def handle_call(:status, _from, state), do: {:reply, status(state), state}
 
-  def handle_call({:enter, _kind, _meta}, _from, %{draining: true} = state) do
-    {:reply, {:error, :draining}, state}
-  end
-
-  def handle_call({:enter, kind, meta}, {owner, _tag}, state) do
-    ref = make_ref()
-    monitor = Process.monitor(owner)
-
-    active =
-      Map.put(state.active, ref, %{
-        kind: normalize_kind(kind),
-        meta: meta,
-        monitor: monitor,
-        owner: owner,
-        started_at: System.monotonic_time(:millisecond)
-      })
-
-    monitors = Map.put(state.monitors, monitor, ref)
-    {:reply, {:ok, ref}, %{state | active: active, monitors: monitors}}
-  end
-
-  def handle_call({:leave, ref}, _from, state) do
-    state = remove_active(state, ref)
-    {:reply, :ok, maybe_reply_waiters(state)}
-  end
-
-  def handle_call({:await_empty, timeout}, from, state) do
-    if map_size(state.active) == 0 do
-      {:reply, :ok, state}
-    else
-      ref = make_ref()
-      timer = await_timer(ref, timeout)
-      {:noreply, %{state | waiters: Map.put(state.waiters, ref, {from, timer})}}
-    end
-  end
-
   @impl true
-  def handle_info({:DOWN, monitor, :process, _owner, _reason}, state) do
-    case Map.pop(state.monitors, monitor) do
-      {nil, _monitors} ->
-        {:noreply, state}
-
-      {ref, monitors} ->
-        state = %{state | active: Map.delete(state.active, ref), monitors: monitors}
-        {:noreply, maybe_reply_waiters(state)}
-    end
+  def handle_info(:sweep, state) do
+    live_kinds(state.table)
+    Process.send_after(self(), :sweep, @sweep_ms)
+    {:noreply, state}
   end
 
-  def handle_info({:await_empty_timeout, ref}, state) do
-    case Map.pop(state.waiters, ref) do
-      {{from, _timer}, waiters} ->
-        GenServer.reply(from, {:error, :timeout})
-        {:noreply, %{state | waiters: waiters}}
-
-      {nil, _waiters} ->
-        {:noreply, state}
-    end
-  end
-
-  defp maybe_reply_waiters(%{active: active, waiters: waiters} = state)
-       when map_size(active) == 0 and map_size(waiters) > 0 do
-    Enum.each(waiters, fn {_ref, {from, timer}} ->
-      cancel_timer(timer)
-      GenServer.reply(from, :ok)
+  # A killed owner can skip its after block. Ignore and reap those leases
+  # on every status check and periodically when nobody checks status.
+  defp live_kinds(table) do
+    Enum.reduce(:ets.tab2list(table), [], fn {ref, owner, kind}, kinds ->
+      if Process.alive?(owner) do
+        [kind | kinds]
+      else
+        :ets.delete(table, ref)
+        kinds
+      end
     end)
-
-    %{state | waiters: %{}}
   end
-
-  defp maybe_reply_waiters(state), do: state
-
-  defp remove_active(state, ref) do
-    case Map.pop(state.active, ref) do
-      {nil, _active} ->
-        state
-
-      {%{monitor: monitor}, active} ->
-        Process.demonitor(monitor, [:flush])
-        %{state | active: active, monitors: Map.delete(state.monitors, monitor)}
-    end
-  end
-
-  defp await_timer(_ref, :infinity), do: nil
-
-  defp await_timer(ref, timeout),
-    do: Process.send_after(self(), {:await_empty_timeout, ref}, timeout)
-
-  defp cancel_timer(nil), do: :ok
-  defp cancel_timer(timer), do: Process.cancel_timer(timer)
 
   defp status(state) do
-    active = active_counts(state.active)
+    kinds = live_kinds(state.table)
+    counts = Enum.frequencies(kinds)
 
     %{
       draining: state.draining,
       ready: not state.draining,
-      serving: active.total > 0,
-      active: active
-    }
-  end
-
-  defp active_counts(active) do
-    counts =
-      active
-      |> Map.values()
-      |> Enum.frequencies_by(& &1.kind)
-
-    %{
-      total: map_size(active),
-      requests: Map.get(counts, :request, 0),
-      streams: Map.get(counts, :stream, 0),
-      agents: Map.get(counts, :agent, 0)
+      serving: kinds != [],
+      active: %{
+        total: length(kinds),
+        requests: Map.get(counts, :request, 0),
+        streams: Map.get(counts, :stream, 0),
+        agents: Map.get(counts, :agent, 0)
+      }
     }
   end
 

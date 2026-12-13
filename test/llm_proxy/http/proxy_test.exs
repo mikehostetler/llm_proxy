@@ -108,6 +108,51 @@ defmodule LLMProxy.HTTP.ProxyTest do
     end)
   end
 
+  test "request setup preserves the path and query and respects exclusions for URI inputs" do
+    Application.put_env(:llm_proxy, :outbound_proxy, "http://squid:3128")
+    Application.put_env(:llm_proxy, :outbound_no_proxy, ["example.org"])
+    url = "https://api.example.org:8443/v1/a%2Fb?version=1&tag=a%20b"
+    uri = URI.parse(url)
+
+    for input <- [url, uri] do
+      req = LLMProxy.HTTP.new(url: input)
+      assert req.url == uri
+      refute req.options[:finch]
+    end
+  end
+
+  test "requests keep credentials and request options separate" do
+    first =
+      LLMProxy.HTTP.new(
+        url: "https://a.example",
+        headers: [{"authorization", "Bearer a"}],
+        receive_timeout: 123
+      )
+
+    second = LLMProxy.HTTP.new(url: "https://b.example")
+
+    assert Req.Request.get_header(first, "authorization") == ["Bearer a"]
+    assert Req.Request.get_header(second, "authorization") == []
+    assert second.url.host == "b.example"
+    refute second.options[:receive_timeout] == 123
+    assert Req.Request.get_private(first, :otel) == Req.Request.get_private(second, :otel)
+    assert is_map(Req.Request.get_private(second, :otel))
+  end
+
+  test "runtime Req defaults and plugins still apply" do
+    previous = Req.default_options()
+    on_exit(fn -> Req.default_options(previous) end)
+    plugin = fn request -> Req.Request.put_header(request, "x-plugin", "active") end
+    req = LLMProxy.HTTP.new(url: "https://example.org", plugins: [plugin])
+    assert Req.Request.get_header(req, "x-plugin") == ["active"]
+
+    Req.default_options(receive_timeout: 456)
+    assert LLMProxy.HTTP.new(url: "https://example.org").options.receive_timeout == 456
+
+    assert LLMProxy.HTTP.new(url: "https://example.org", receive_timeout: 789).options.receive_timeout ==
+             789
+  end
+
   describe "conn_opts/1" do
     test "connects directly without a setting or environment variable" do
       assert Proxy.conn_opts("https://api.anthropic.com/v1") == []
