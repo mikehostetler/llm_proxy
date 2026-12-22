@@ -68,12 +68,20 @@ require_tools() {
 }
 
 # Compilers for NIF dependencies such as exqlite, plus download tools.
+packages=(build-essential curl unzip ca-certificates)
+
+packages_installed() {
+  local status
+  status=$(dpkg-query -W -f='${Status}\n' "${packages[@]}" 2>/dev/null) || return 1
+  [[ $(grep -c '^install ok installed$' <<<"$status") -eq ${#packages[@]} ]]
+}
+
 install_packages() {
-  if require_tools gcc make curl unzip 2>/dev/null && [[ -e /etc/ssl/certs/ca-certificates.crt ]]; then
+  if packages_installed; then
     echo "system packages already installed"
   else
     retry 3 sudo timeout 300 apt-get update -qq
-    retry 3 sudo timeout 600 apt-get install -y -qq build-essential curl unzip ca-certificates
+    retry 3 sudo timeout 600 apt-get install -y -qq "${packages[@]}"
   fi
 }
 
