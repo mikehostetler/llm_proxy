@@ -1,26 +1,129 @@
 #!/usr/bin/env bash
+# Amp orb setup for llm_proxy: pinned Erlang/OTP and Elixir, Hex, rebar3, and
+# locked dependencies. Fetch only: compilation and tests stay with assignments.
+# Idempotent and fast on a warm snapshot.
 set -euo pipefail
-cd "$(dirname "$0")/.."
 
-if ! command -v mix >/dev/null; then
-  sudo apt-get update -qq
-  sudo apt-get install -y -qq build-essential curl unzip ca-certificates
-  tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' EXIT
-  fetch() {
-    curl -fsSL --retry 3 "https://builds.hex.pm/builds/$1" -o "$tmp/$2"
-    echo "$3  $tmp/$2" | sha256sum -c -
-  }
-  fetch otp/ubuntu-22.04/OTP-29.0.3.tar.gz otp f38fb22fb9e3b53f49bebe28257d20618ce1df4d541293bceb9e04852b867b73
-  fetch elixir/v1.20.2-otp-29.zip ex a9e88cd41fbbba7da6f6dc237a49dd2ed4e70457121035cc7fc56ad05582f394
-  sudo mkdir -p /opt/erlang /opt/elixir/1.20.2
-  sudo tar -xzf "$tmp/otp" -C /opt/erlang
-  otp=/opt/erlang/OTP-29.0.3
-  sudo "$otp/Install" -minimal "$otp"
-  sudo unzip -qo "$tmp/ex" -d /opt/elixir/1.20.2
-  sudo ln -sfn "$otp"/bin/{erl,erlc,epmd,escript,dialyzer} /opt/elixir/1.20.2/bin/{elixir,elixirc,iex,mix} /usr/local/bin/
-fi
+OTP_VERSION=29.0.3
+ELIXIR_VERSION=1.20.2
+OTP_SHA256=f38fb22fb9e3b53f49bebe28257d20618ce1df4d541293bceb9e04852b867b73
+ELIXIR_SHA256=a9e88cd41fbbba7da6f6dc237a49dd2ed4e70457121035cc7fc56ad05582f394
 
-mix local.hex --force
-mix local.rebar --force
-mix deps.get --check-locked
+otp=/opt/erlang/OTP-$OTP_VERSION
+ex=/opt/elixir/$ELIXIR_VERSION
+
+now() { date +%s%3N; }
+start=$(now)
+current_step=init
+step_start=$start
+tmp=$(mktemp -d)
+
+finish() {
+  local rc=$?
+  rm -rf "$tmp" || true
+  if ((rc == 0)); then
+    echo "LLMProxy setup ok setup_ms=$(($(now) - start))"
+  else
+    echo "LLMProxy setup FAILED step=$current_step rc=$rc step_ms=$(($(now) - step_start)) setup_ms=$(($(now) - start))" >&2
+  fi
+  exit "$rc"
+}
+trap finish EXIT
+
+# Runs one named step and prints its duration. A failing command exits the
+# script through errexit, and the EXIT trap names the failed step.
+step() {
+  current_step=$1
+  shift
+  step_start=$(now)
+  echo "==> $current_step"
+  "$@"
+  echo "<== $current_step step_ms=$(($(now) - step_start))"
+}
+
+# Retries one external command at most $1 times with a short backoff.
+retry() {
+  local attempts=$1 n=1
+  shift
+  until "$@"; do
+    if ((n >= attempts)); then
+      echo "giving up after $n attempts: $*" >&2
+      return 1
+    fi
+    echo "attempt $n failed, retrying: $*" >&2
+    sleep $((n * 2))
+    n=$((n + 1))
+  done
+}
+
+require_tools() {
+  local missing=() tool
+  for tool in "$@"; do
+    command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+  done
+  if ((${#missing[@]})); then
+    echo "missing required tools: ${missing[*]}" >&2
+    return 1
+  fi
+}
+
+# Compilers for NIF dependencies such as exqlite, plus download tools.
+install_packages() {
+  if require_tools gcc make curl unzip 2>/dev/null && [[ -e /etc/ssl/certs/ca-certificates.crt ]]; then
+    echo "system packages already installed"
+  else
+    retry 3 sudo timeout 300 apt-get update -qq
+    retry 3 sudo timeout 600 apt-get install -y -qq build-essential curl unzip ca-certificates
+  fi
+}
+
+fetch() {
+  curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 600 \
+    "https://builds.hex.pm/builds/$1" -o "$tmp/$2"
+  echo "$3  $tmp/$2" | sha256sum -c -
+}
+
+install_toolchain() {
+  if [[ -x $otp/bin/erl && -x $ex/bin/mix ]]; then
+    echo "OTP $OTP_VERSION and Elixir $ELIXIR_VERSION already installed"
+  else
+    fetch "otp/ubuntu-22.04/OTP-$OTP_VERSION.tar.gz" otp "$OTP_SHA256"
+    fetch "elixir/v$ELIXIR_VERSION-otp-29.zip" ex "$ELIXIR_SHA256"
+    sudo mkdir -p /opt/erlang "$ex"
+    sudo tar -xzf "$tmp/otp" -C /opt/erlang
+    sudo "$otp/Install" -minimal "$otp"
+    sudo unzip -qo "$tmp/ex" -d "$ex"
+  fi
+  sudo ln -sfn "$otp"/bin/{erl,erlc,epmd,escript,dialyzer} "$ex"/bin/{elixir,elixirc,iex,mix} /usr/local/bin/
+  elixir --version
+}
+
+install_mix_tools() {
+  if compgen -G "$HOME/.mix/archives/hex-*/ebin" >/dev/null ||
+    compgen -G "$HOME/.mix/archives/hex-*/hex-*/ebin" >/dev/null; then
+    echo "Hex already installed"
+  else
+    retry 3 timeout 300 mix local.hex --force
+  fi
+  if [[ -x $HOME/.mix/elixir/1-20-otp-29/rebar3 ]]; then
+    echo "rebar3 already installed"
+  else
+    retry 3 timeout 300 mix local.rebar --force
+  fi
+}
+
+fetch_deps() {
+  sha256sum mix.exs mix.lock >"$tmp/key"
+  retry 3 timeout 900 mix deps.get --check-locked
+  # Fail if the fetch changed mix.exs or mix.lock.
+  sha256sum -c "$tmp/key"
+}
+
+step "check tools" require_tools date mktemp sudo sha256sum tar timeout
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+echo "repo $PWD"
+export PATH=/usr/local/bin:$PATH
+step "system packages" install_packages
+step "toolchain" install_toolchain
+step "hex and rebar3" install_mix_tools
+step "dependencies" fetch_deps
